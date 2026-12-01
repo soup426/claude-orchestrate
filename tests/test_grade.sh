@@ -28,8 +28,9 @@ cat > "$W/x2t/x2t" <<'EOF'
 exec python3 -I -c 'import sys, xml.etree.ElementTree as E; open(E.parse(sys.argv[1]).find("m_sFileTo").text, "w").write("%PDF-1.4 fake")' "$1"
 EOF
 chmod +x "$W/bin/claude" "$W/x2t/x2t"
-export FAKE_LOG=$W/log GRADE_CLAUDE=$W/bin/claude GRADE_X2T=$W/x2t/x2t GRADE_FONTS=$W/fonts GRADE_TOKEN_FILE=$W/no-token
-unset CLAUDE_CONFIG_DIR CLAUDE_CODE_OAUTH_TOKEN
+# A throwaway HOME, so the real ~/.config/grade/oauth-token never takes part; UTF-8 for the $'\u..' inputs.
+export FAKE_LOG=$W/log GRADE_CLAUDE=$W/bin/claude GRADE_X2T=$W/x2t/x2t GRADE_FONTS=$W/fonts HOME=$W/home LC_ALL=C.UTF-8
+unset CLAUDE_CONFIG_DIR CLAUDE_CODE_OAUTH_TOKEN GRADE_TOKEN_FILE
 
 # Inputs, plus a secret beside them that must never reach the packet.
 mkdir -p "$W/in/work/sub" "$W/in/assign"
@@ -104,9 +105,18 @@ ok "token never in argv" '! command grep -q fake-token "$r/argv"'
 ok "config dir is set, empty, and outside the packet" '[ "$cfg" != unset ] && [ ! -s "$r/cfgfiles" ] && [[ $cfg != "$(cat "$r/cwd")"* ]]'
 ok "config dir removed afterwards" '[ ! -e "$cfg" ]'
 ok "mode 600 token: no warnings" '[[ $out != *"no token file"* && $out != *"readable by"* ]]'
-chmod 644 "$W/token"
+chmod 604 "$W/token"
 out=$(GRADE_TOKEN_FILE=$W/token bash "$G" "$W/in/assign" "$W/in/work/essay.md" 2>&1)
-ok "group/other-readable token warns" '[[ $out == *"readable by"* && $out != *fake-token* ]]'
+ok "other-readable token warns" '[[ $out == *"readable by"* && $out != *fake-token* ]]'
+chmod 600 "$W/token"; mkdir -p "$W/home/.config/grade"; ln -s "$W/token" "$W/home/.config/grade/oauth-token"
+rm -rf "$W"/log/run.*
+out=$(bash "$G" "$W/in/assign" "$W/in/work/essay.md" 2>&1); rc=$?
+r=$(echo "$W"/log/run.*)
+ok "default path, symlinked 600 token: used, no warnings" '[ "$rc" -eq 0 ] && [[ $(cat "$r/auth") == *" TOK=fake-token-123" && $out != *"readable by"* ]]'
+rm "$W/home/.config/grade/oauth-token"
+rm -rf "$W"/log/run.*
+out=$(GRADE_TOKEN_FILE=$W/typo-token bash "$G" "$W/in/assign" "$W/in/work/essay.md" 2>&1); rc=$?
+ok "GRADE_TOKEN_FILE set but missing fails before any grader" '[ "$rc" -ne 0 ] && [[ $out == *typo-token* ]] && ! compgen -G "$W/log/run.*" >/dev/null'
 printf 'bad token with spaces\n' > "$W/badtoken"
 out=$(GRADE_TOKEN_FILE=$W/badtoken bash "$G" "$W/in/assign" "$W/in/work/essay.md" 2>&1); rc=$?
 ok "malformed token file fails without printing it" '[ "$rc" -ne 0 ] && [[ $out != *"bad token"* ]]'

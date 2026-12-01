@@ -20,6 +20,8 @@ x2t=${GRADE_X2T:-/opt/onlyoffice/desktopeditors/converter/x2t}
 fonts=${GRADE_FONTS:-$HOME/.local/share/onlyoffice/desktopeditors/data/fonts}
 limit=${GRADE_TIMEOUT:-1200}
 tokfile=${GRADE_TOKEN_FILE:-$HOME/.config/grade/oauth-token}
+# A token path set on purpose must exist: a typo would otherwise quietly send the account email to the grader.
+[ -z "${GRADE_TOKEN_FILE:-}" ] || [ -e "$tokfile" ] || { echo "grade: GRADE_TOKEN_FILE $tokfile not found" >&2; exit 1; }
 
 usage() { echo "usage: grade [-n N] <assignment file or dir> <work file or dir>..." >&2; exit 2; }
 die() { echo "grade: $*" >&2; exit 1; }
@@ -37,7 +39,8 @@ tok=
 if [ -e "$tokfile" ]; then
   tok=$(<"$tokfile")
   [[ $tok =~ ^[A-Za-z0-9._-]+$ ]] || die "$tokfile must hold one token on one line (value not shown)"
-  [[ $(stat -Lc %a "$tokfile") == ?00 ]] || echo "grade: warning: $tokfile is readable by others (chmod 600 it)" >&2
+  m=$(stat -Lc %a "$tokfile" 2>/dev/null) || m=
+  [[ ${m: -2} == 00 ]] || echo "grade: warning: $tokfile is readable by others (chmod 600 it)" >&2
 else
   echo "grade: no token file at $tokfile, so the grader will see the account email (see the header of $0)" >&2
 fi
