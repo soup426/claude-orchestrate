@@ -31,8 +31,12 @@ shift $((OPTIND - 1))
 for f in "$@"; do [ -e "$f" ] || die "not found: $f"; done
 
 tmp=$(mktemp -d /tmp/grade.XXXXXXXXXX)   # holds one packet per grader and the reports, deleted on exit
-trap 'rm -rf "$tmp"' EXIT
+pids=()
+# On any exit, stop graders still running (each job is `timeout`, which passes the signal to claude), then clean up.
+trap 'for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; rm -rf "$tmp"' EXIT
+trap 'exit 130' INT TERM
 
+xml() { local s=${1//'&'/'&amp;'}; s=${s//'<'/'&lt;'}; printf %s "${s//'>'/'&gt;'}"; }   # quoted: bash 5.2 reads a bare & as the match
 to_pdf() {  # to_pdf <office file>: replace it with <name>.pdf, or fail
   local src=$1 pdf=${1%.*}.pdf p
   [ -e "$pdf" ] && die "$(basename "$src") and $(basename "$pdf") would collide after conversion"
@@ -40,33 +44,44 @@ to_pdf() {  # to_pdf <office file>: replace it with <name>.pdf, or fail
   cat > "$p/params.xml" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <TaskQueueDataConvert xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
-  <m_sFileFrom>$src</m_sFileFrom><m_sFileTo>$pdf</m_sFileTo><m_nFormatTo>513</m_nFormatTo>
-  <m_sFontDir>$fonts</m_sFontDir><m_sAllFontsPath>$fonts/AllFonts.js</m_sAllFontsPath>
+  <m_sFileFrom>$(xml "$src")</m_sFileFrom><m_sFileTo>$(xml "$pdf")</m_sFileTo><m_nFormatTo>513</m_nFormatTo>
+  <m_sFontDir>$(xml "$fonts")</m_sFontDir><m_sAllFontsPath>$(xml "$fonts")/AllFonts.js</m_sAllFontsPath>
   <m_sTempDir>$p</m_sTempDir><m_bIsNoBase64>true</m_bIsNoBase64>
 </TaskQueueDataConvert>
 EOF
-  # x2t must run from its own directory to find its libraries.
-  (cd "$(dirname "$x2t")" && "$x2t" "$p/params.xml") >/dev/null 2>&1 && [ -s "$pdf" ] ||
+  # x2t must run from its own directory to find its libraries. It parses untrusted files, so it gets a time limit.
+  (cd "$(dirname "$x2t")" && timeout 120 "$x2t" "$p/params.xml") >/dev/null 2>&1 && [ -s "$pdf" ] ||
     die "could not convert $(basename "$src") to PDF (export it to PDF yourself and pass that)"
   rm -f "$src"; rm -rf "$p"
 }
 
-# Build the first packet: copies only, symlinks resolved, so nothing in it points outside.
+# Build the first packet from copies. A path the user named is followed if it is a link. Inside a named folder,
+# links, special files and dotfiles at any depth stay out, so nothing from elsewhere on disk (or a .git with old
+# drafts) reaches the grader.
 pk=$tmp/p1/grade.$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')
 mkdir -p "$pk/assignment" "$pk/work"
-put() {  # put <src> <dest dir>
+put() {  # put <src> <dest dir> <L to follow links | P to copy them as links>
   local dst=$2/$(basename "$1")
-  [ -e "$dst" ] && die "two inputs are both named $(basename "$1"); rename one"
-  cp -rL -- "$1" "$dst"
+  { [ -e "$dst" ] || [ -L "$dst" ]; } && die "two inputs are both named $(basename "$1"); rename one"
+  cp -r"$3" -- "$1" "$dst"
 }
-add() {  # add <file or dir> <dest dir>: a dir's visible entries go straight into dest (dotfiles such as .git stay out)
+add() {  # add <file or dir> <dest dir>: a folder's visible entries go straight into dest
   if [ -d "$1" ]; then
-    local e; for e in "$1"/*; do [ -e "$e" ] && put "$e" "$2"; done
-  else put "$1" "$2"; fi
+    local e x
+    for e in "$1"/*; do
+      { [ -e "$e" ] || [ -L "$e" ]; } || continue
+      put "$e" "$2" P
+      while IFS= read -r -d '' x; do
+        echo "grade: left out (link, special file or dotfile): ${x#"$pk"/}" >&2; rm -rf -- "$x"
+      done < <(find "$2/$(basename "$e")" \( -type l -o -name '.*' -o ! \( -type f -o -type d \) \) -prune -print0)
+    done
+  else put "$1" "$2" L; fi
 }
 a=$1; shift
 add "$a" "$pk/assignment"
 for w in "$@"; do add "$w" "$pk/work"; done
+[ -n "$(ls -A "$pk/assignment")" ] || die "no assignment files in $a"
+[ -n "$(ls -A "$pk/work")" ] || die "no work files in $*"
 while IFS= read -r -d '' f; do to_pdf "$f"; done < <(find "$pk" -type f \
   \( -iname '*.docx' -o -iname '*.doc' -o -iname '*.pptx' -o -iname '*.ppt' -o -iname '*.xlsx' -o -iname '*.xls' \
      -o -iname '*.odt' -o -iname '*.odp' -o -iname '*.ods' -o -iname '*.rtf' \) -print0)
@@ -78,13 +93,13 @@ for i in $(seq 2 "$n"); do
 done
 
 task="Grade the work in ./work against the assignment in ./assignment. Read every file in both folders first."
-pids=()
 for i in $(seq 1 "$n"); do
   d=$(echo "$tmp/p$i"/grade.*)
-  (cd "$d" && CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 \
+  # dontAsk: any tool call that would need a permission prompt (a read outside the packet) is denied, not asked.
+  (cd "$d" && exec env CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 \
     timeout "$limit" "$claude" -p --setting-sources "" --strict-mcp-config --disable-slash-commands \
-      --tools "Read,Glob,Grep" --no-session-persistence --model "$model" --system-prompt-file "$prompt" \
-      "$task" </dev/null >"$tmp/report$i" 2>&1) &
+      --tools "Read,Glob,Grep" --permission-mode dontAsk --no-session-persistence --model "$model" \
+      --system-prompt-file "$prompt" "$task" </dev/null >"$tmp/report$i" 2>&1) &
   pids+=($!)
 done
 rc=0
@@ -93,7 +108,7 @@ for i in $(seq 1 "$n"); do wait "${pids[$((i - 1))]}" || { rc=1; echo "grade: gr
 scores=()
 for i in $(seq 1 "$n"); do
   [ "$n" -gt 1 ] && echo "=== Grader $i of $n ==="
-  cat "$tmp/report$i"; echo
+  tr -d '\000-\010\013-\037\177' < "$tmp/report$i"; echo   # the report is untrusted text: no terminal escapes
   s=$(sed -n 's/^SCORE: *\([0-9.]*\/[0-9.]*\).*/\1/p' "$tmp/report$i" | head -1)
   scores+=("${s:-none}")
 done
