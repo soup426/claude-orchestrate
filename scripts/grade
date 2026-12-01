@@ -37,6 +37,9 @@ tok=
 if [ -e "$tokfile" ]; then
   tok=$(<"$tokfile")
   [[ $tok =~ ^[A-Za-z0-9._-]+$ ]] || die "$tokfile must hold one token on one line (value not shown)"
+  [[ $(stat -Lc %a "$tokfile") == ?00 ]] || echo "grade: warning: $tokfile is readable by others (chmod 600 it)" >&2
+else
+  echo "grade: no token file at $tokfile, so the grader will see the account email (see the header of $0)" >&2
 fi
 
 tmp=$(mktemp -d /tmp/grade.XXXXXXXXXX)   # holds one packet per grader and the reports, deleted on exit

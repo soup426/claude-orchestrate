@@ -84,6 +84,7 @@ ok "top-level link copied as a real file" 'command grep -qx "./work/top-link.md"
 ok "name with & < > converts (rc=$rc)" '[ "$rc" -eq 0 ] && command grep -qx "./work/we&ird <x>.pdf" "$r/files"'
 ok "escape characters stripped from the report" '[ "$esc" -eq 0 ] && [[ $out == *"SCORE: 70"* ]]'
 ok "no token file: login config used as is" '[ "$(cat "$r/auth")" = "CFG=unset TOK=unset" ]'
+ok "no token file: says the email will reach the grader" '[[ $out == *"no token file"* ]]'
 
 # 1c. Bidi overrides, C1 controls (as characters and as a raw byte) are stripped too, ordinary text survives.
 rm -rf "$W"/log/run.*
@@ -102,6 +103,10 @@ ok "token passed in the environment, newline trimmed" '[[ $(cat "$r/auth") == *"
 ok "token never in argv" '! command grep -q fake-token "$r/argv"'
 ok "config dir is set, empty, and outside the packet" '[ "$cfg" != unset ] && [ ! -s "$r/cfgfiles" ] && [[ $cfg != "$(cat "$r/cwd")"* ]]'
 ok "config dir removed afterwards" '[ ! -e "$cfg" ]'
+ok "mode 600 token: no warnings" '[[ $out != *"no token file"* && $out != *"readable by"* ]]'
+chmod 644 "$W/token"
+out=$(GRADE_TOKEN_FILE=$W/token bash "$G" "$W/in/assign" "$W/in/work/essay.md" 2>&1)
+ok "group/other-readable token warns" '[[ $out == *"readable by"* && $out != *fake-token* ]]'
 printf 'bad token with spaces\n' > "$W/badtoken"
 out=$(GRADE_TOKEN_FILE=$W/badtoken bash "$G" "$W/in/assign" "$W/in/work/essay.md" 2>&1); rc=$?
 ok "malformed token file fails without printing it" '[ "$rc" -ne 0 ] && [[ $out != *"bad token"* ]]'
