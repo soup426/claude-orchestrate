@@ -72,7 +72,8 @@ add() {  # add <file or dir> <dest dir>: a folder's visible entries go straight 
       { [ -e "$e" ] || [ -L "$e" ]; } || continue
       put "$e" "$2" P
       while IFS= read -r -d '' x; do
-        echo "grade: left out (link, special file or dotfile): ${x#"$pk"/}" >&2; rm -rf -- "$x"
+        echo "grade: left out (link, special file or dotfile): ${x#"$pk"/}" | tr -d '\000-\010\013-\037\177' >&2
+        rm -rf -- "$x"
       done < <(find "$2/$(basename "$e")" \( -type l -o -name '.*' -o ! \( -type f -o -type d \) \) -prune -print0)
     done
   else put "$1" "$2" L; fi
@@ -104,6 +105,7 @@ for i in $(seq 1 "$n"); do
 done
 rc=0
 for i in $(seq 1 "$n"); do wait "${pids[$((i - 1))]}" || { rc=1; echo "grade: grader $i failed" >&2; }; done
+pids=()   # all reaped: the exit trap must not kill a pid that may have been reused
 
 scores=()
 for i in $(seq 1 "$n"); do
