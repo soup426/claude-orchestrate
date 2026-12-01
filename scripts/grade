@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# grade: grade work against an assignment with a sealed headless Claude that sees only those files.
+# Usage: grade [-n N] <assignment file or dir> <work file or dir>...
+#   -n N  run N independent graders (1-5, default 1) and print every report plus the spread of scores
+# Each grader is a fresh `claude -p` with no CLAUDE.md, no auto-memory, no settings, hooks, plugins, skills or MCP
+# servers, and read-only tools, started in a temp folder that holds only copies of the given files. Office files
+# are converted to PDF first (OnlyOffice x2t) so the grader can read them.
+# --bare would be simpler but only accepts an API key, so the flags below do the same on a subscription login.
+# The account email Claude Code adds from the login still reaches the grader.
+# Env: GRADE_CLAUDE (claude binary), GRADE_MODEL (default sonnet), GRADE_X2T, GRADE_FONTS, GRADE_TIMEOUT (seconds).
+set -euo pipefail
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+prompt=$here/grader.md
+claude=${GRADE_CLAUDE:-claude}
+model=${GRADE_MODEL:-sonnet}
+x2t=${GRADE_X2T:-/opt/onlyoffice/desktopeditors/converter/x2t}
+fonts=${GRADE_FONTS:-$HOME/.local/share/onlyoffice/desktopeditors/data/fonts}
+limit=${GRADE_TIMEOUT:-1200}
+
+usage() { echo "usage: grade [-n N] <assignment file or dir> <work file or dir>..." >&2; exit 2; }
+die() { echo "grade: $*" >&2; exit 1; }
+
+n=1
+while getopts n: o; do
+  case $o in n) n=$OPTARG ;; *) usage ;; esac
+done
+shift $((OPTIND - 1))
+[[ $n =~ ^[1-5]$ ]] || usage
+[ $# -ge 2 ] || usage
+[ -r "$prompt" ] || die "grader prompt not found at $prompt"
+for f in "$@"; do [ -e "$f" ] || die "not found: $f"; done
+
+tmp=$(mktemp -d /tmp/grade.XXXXXXXXXX)   # holds one packet per grader and the reports, deleted on exit
+trap 'rm -rf "$tmp"' EXIT
+
+to_pdf() {  # to_pdf <office file>: replace it with <name>.pdf, or fail
+  local src=$1 pdf=${1%.*}.pdf p
+  [ -e "$pdf" ] && die "$(basename "$src") and $(basename "$pdf") would collide after conversion"
+  p=$(mktemp -d "$tmp/x2t.XXXXXX")
+  cat > "$p/params.xml" <<EOF
+<?xml version="1.0" encoding="utf-8"?>
+<TaskQueueDataConvert xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+  <m_sFileFrom>$src</m_sFileFrom><m_sFileTo>$pdf</m_sFileTo><m_nFormatTo>513</m_nFormatTo>
+  <m_sFontDir>$fonts</m_sFontDir><m_sAllFontsPath>$fonts/AllFonts.js</m_sAllFontsPath>
+  <m_sTempDir>$p</m_sTempDir><m_bIsNoBase64>true</m_bIsNoBase64>
+</TaskQueueDataConvert>
+EOF
+  # x2t must run from its own directory to find its libraries.
+  (cd "$(dirname "$x2t")" && "$x2t" "$p/params.xml") >/dev/null 2>&1 && [ -s "$pdf" ] ||
+    die "could not convert $(basename "$src") to PDF (export it to PDF yourself and pass that)"
+  rm -f "$src"; rm -rf "$p"
+}
+
+# Build the first packet: copies only, symlinks resolved, so nothing in it points outside.
+pk=$tmp/p1/grade.$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')
+mkdir -p "$pk/assignment" "$pk/work"
+put() {  # put <src> <dest dir>
+  local dst=$2/$(basename "$1")
+  [ -e "$dst" ] && die "two inputs are both named $(basename "$1"); rename one"
+  cp -rL -- "$1" "$dst"
+}
+add() {  # add <file or dir> <dest dir>: a dir's visible entries go straight into dest (dotfiles such as .git stay out)
+  if [ -d "$1" ]; then
+    local e; for e in "$1"/*; do [ -e "$e" ] && put "$e" "$2"; done
+  else put "$1" "$2"; fi
+}
+a=$1; shift
+add "$a" "$pk/assignment"
+for w in "$@"; do add "$w" "$pk/work"; done
+while IFS= read -r -d '' f; do to_pdf "$f"; done < <(find "$pk" -type f \
+  \( -iname '*.docx' -o -iname '*.doc' -o -iname '*.pptx' -o -iname '*.ppt' -o -iname '*.xlsx' -o -iname '*.xls' \
+     -o -iname '*.odt' -o -iname '*.odp' -o -iname '*.ods' -o -iname '*.rtf' \) -print0)
+
+# One packet per grader so no grader can see another's files.
+for i in $(seq 2 "$n"); do
+  d=$tmp/p$i/grade.$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  mkdir -p "$tmp/p$i" && cp -r "$pk" "$d"
+done
+
+task="Grade the work in ./work against the assignment in ./assignment. Read every file in both folders first."
+pids=()
+for i in $(seq 1 "$n"); do
+  d=$(echo "$tmp/p$i"/grade.*)
+  (cd "$d" && CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 \
+    timeout "$limit" "$claude" -p --setting-sources "" --strict-mcp-config --disable-slash-commands \
+      --tools "Read,Glob,Grep" --no-session-persistence --model "$model" --system-prompt-file "$prompt" \
+      "$task" </dev/null >"$tmp/report$i" 2>&1) &
+  pids+=($!)
+done
+rc=0
+for i in $(seq 1 "$n"); do wait "${pids[$((i - 1))]}" || { rc=1; echo "grade: grader $i failed" >&2; }; done
+
+scores=()
+for i in $(seq 1 "$n"); do
+  [ "$n" -gt 1 ] && echo "=== Grader $i of $n ==="
+  cat "$tmp/report$i"; echo
+  s=$(sed -n 's/^SCORE: *\([0-9.]*\/[0-9.]*\).*/\1/p' "$tmp/report$i" | head -1)
+  scores+=("${s:-none}")
+done
+if [ "$n" -gt 1 ]; then (IFS=,; echo "Scores: ${scores[*]}" | sed 's/,/, /g'); fi
+exit "$rc"

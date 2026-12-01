@@ -22,6 +22,7 @@ for f in "$here"/agents/*.md; do pairs+=("$f|$claude/agents/$(basename "$f")"); 
 for f in "$here"/skills/*/*.md; do pairs+=("$f|$claude/skills/$(basename "$(dirname "$f")")/$(basename "$f")"); done   # SKILL.md and its reference files
 for f in "$here"/hooks/*.sh "$here"/hooks/*.py; do pairs+=("$f|$claude/hooks/$(basename "$f")"); done
 pairs+=("$here/scripts/write_proposals.py|$claude/orchestrate/write_proposals.py")
+pairs+=("$here/scripts/grade|$claude/orchestrate/grade" "$here/scripts/grader.md|$claude/orchestrate/grader.md")
 pairs+=("$here/systemd/orchestrate.slice|$sysd/orchestrate.slice")
 
 # Pass 1: refuse before writing anything if a different file is already there.
