@@ -6,8 +6,11 @@
 # servers, and read-only tools, started in a temp folder that holds only copies of the given files. Office files
 # are converted to PDF first (OnlyOffice x2t) so the grader can read them.
 # --bare would be simpler but only accepts an API key, so the flags below do the same on a subscription login.
-# The account email Claude Code adds from the login still reaches the grader.
-# Env: GRADE_CLAUDE (claude binary), GRADE_MODEL (default sonnet), GRADE_X2T, GRADE_FONTS, GRADE_TIMEOUT (seconds).
+# With the normal login, Claude Code also tells the grader the account email. To keep that out, save a token from
+# `claude setup-token` in GRADE_TOKEN_FILE (default ~/.config/grade/oauth-token, mode 600): each grader then runs with
+# that token and an empty config dir, so it has no account profile at all.
+# Env: GRADE_CLAUDE (claude binary), GRADE_MODEL (default sonnet), GRADE_X2T, GRADE_FONTS, GRADE_TIMEOUT (seconds),
+# GRADE_TOKEN_FILE.
 set -euo pipefail
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 prompt=$here/grader.md
@@ -16,6 +19,7 @@ model=${GRADE_MODEL:-sonnet}
 x2t=${GRADE_X2T:-/opt/onlyoffice/desktopeditors/converter/x2t}
 fonts=${GRADE_FONTS:-$HOME/.local/share/onlyoffice/desktopeditors/data/fonts}
 limit=${GRADE_TIMEOUT:-1200}
+tokfile=${GRADE_TOKEN_FILE:-$HOME/.config/grade/oauth-token}
 
 usage() { echo "usage: grade [-n N] <assignment file or dir> <work file or dir>..." >&2; exit 2; }
 die() { echo "grade: $*" >&2; exit 1; }
@@ -29,6 +33,11 @@ shift $((OPTIND - 1))
 [ $# -ge 2 ] || usage
 [ -r "$prompt" ] || die "grader prompt not found at $prompt"
 for f in "$@"; do [ -e "$f" ] || die "not found: $f"; done
+tok=
+if [ -e "$tokfile" ]; then
+  tok=$(<"$tokfile")
+  [[ $tok =~ ^[A-Za-z0-9._-]+$ ]] || die "$tokfile must hold one token on one line (value not shown)"
+fi
 
 tmp=$(mktemp -d /tmp/grade.XXXXXXXXXX)   # holds one packet per grader and the reports, deleted on exit
 pids=()
@@ -36,6 +45,8 @@ pids=()
 trap 'for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; rm -rf "$tmp"' EXIT
 trap 'exit 130' INT TERM
 
+# Untrusted text for the terminal: drop C0/C1 controls (keeping tab and newline) and bidi overrides; bad UTF-8 becomes U+FFFD.
+clean() { python3 -I -c 'import re, sys; sys.stdout.write(re.sub("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", "", sys.stdin.buffer.read().decode("utf-8", "replace")))'; }
 xml() { local s=${1//'&'/'&amp;'}; s=${s//'<'/'&lt;'}; printf %s "${s//'>'/'&gt;'}"; }   # quoted: bash 5.2 reads a bare & as the match
 to_pdf() {  # to_pdf <office file>: replace it with <name>.pdf, or fail
   local src=$1 pdf=${1%.*}.pdf p
@@ -72,7 +83,7 @@ add() {  # add <file or dir> <dest dir>: a folder's visible entries go straight 
       { [ -e "$e" ] || [ -L "$e" ]; } || continue
       put "$e" "$2" P
       while IFS= read -r -d '' x; do
-        echo "grade: left out (link, special file or dotfile): ${x#"$pk"/}" | tr -d '\000-\010\013-\037\177' >&2
+        echo "grade: left out (link, special file or dotfile): ${x#"$pk"/}" | clean >&2
         rm -rf -- "$x"
       done < <(find "$2/$(basename "$e")" \( -type l -o -name '.*' -o ! \( -type f -o -type d \) \) -prune -print0)
     done
@@ -96,8 +107,10 @@ done
 task="Grade the work in ./work against the assignment in ./assignment. Read every file in both folders first."
 for i in $(seq 1 "$n"); do
   d=$(echo "$tmp/p$i"/grade.*)
+  [ -z "$tok" ] || mkdir "$tmp/cfg$i"   # beside the packet, never inside it
   # dontAsk: any tool call that would need a permission prompt (a read outside the packet) is denied, not asked.
-  (cd "$d" && exec env CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 \
+  # The token goes in the environment, never in argv (ps shows argv).
+  (cd "$d" && { [ -z "$tok" ] || export CLAUDE_CONFIG_DIR=$tmp/cfg$i CLAUDE_CODE_OAUTH_TOKEN=$tok; } && exec env CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 \
     timeout "$limit" "$claude" -p --setting-sources "" --strict-mcp-config --disable-slash-commands \
       --tools "Read,Glob,Grep" --permission-mode dontAsk --no-session-persistence --model "$model" \
       --system-prompt-file "$prompt" "$task" </dev/null >"$tmp/report$i" 2>&1) &
@@ -110,7 +123,7 @@ pids=()   # all reaped: the exit trap must not kill a pid that may have been reu
 scores=()
 for i in $(seq 1 "$n"); do
   [ "$n" -gt 1 ] && echo "=== Grader $i of $n ==="
-  tr -d '\000-\010\013-\037\177' < "$tmp/report$i"; echo   # the report is untrusted text: no terminal escapes
+  clean < "$tmp/report$i"; echo   # the report is untrusted text
   s=$(sed -n 's/^SCORE: *\([0-9.]*\/[0-9.]*\).*/\1/p' "$tmp/report$i" | head -1)
   scores+=("${s:-none}")
 done

@@ -12,10 +12,14 @@ cat > "$W/bin/claude" <<'EOF'
 d=$(mktemp -d "$FAKE_LOG/run.XXXXXX")
 printf '%s\n' "$@" > "$d/argv"
 printf 'MDS=%s MEM=%s\n' "${CLAUDE_CODE_DISABLE_CLAUDE_MDS-}" "${CLAUDE_CODE_DISABLE_AUTO_MEMORY-}" > "$d/env"
+printf 'CFG=%s TOK=%s\n' "${CLAUDE_CONFIG_DIR-unset}" "${CLAUDE_CODE_OAUTH_TOKEN-unset}" > "$d/auth"
+[ -n "${CLAUDE_CONFIG_DIR-}" ] && find "$CLAUDE_CONFIG_DIR" -mindepth 1 > "$d/cfgfiles"
 pwd > "$d/cwd"
 find . -mindepth 1 | sort > "$d/files"
+echo $$ > "$d/pid"
+[ -n "${FAKE_SLEEP-}" ] && exec sleep "$FAKE_SLEEP"
 echo "SCORE: ${FAKE_SCORE:-80}/100"
-echo "report body"
+printf 'report body%s\n' "${FAKE_EXTRA-}"
 EOF
 # Fake x2t: parses params.xml as real XML (so bad escaping fails) and writes a PDF where m_sFileTo says.
 mkdir -p "$W/x2t"
@@ -24,7 +28,8 @@ cat > "$W/x2t/x2t" <<'EOF'
 exec python3 -I -c 'import sys, xml.etree.ElementTree as E; open(E.parse(sys.argv[1]).find("m_sFileTo").text, "w").write("%PDF-1.4 fake")' "$1"
 EOF
 chmod +x "$W/bin/claude" "$W/x2t/x2t"
-export FAKE_LOG=$W/log GRADE_CLAUDE=$W/bin/claude GRADE_X2T=$W/x2t/x2t GRADE_FONTS=$W/fonts
+export FAKE_LOG=$W/log GRADE_CLAUDE=$W/bin/claude GRADE_X2T=$W/x2t/x2t GRADE_FONTS=$W/fonts GRADE_TOKEN_FILE=$W/no-token
+unset CLAUDE_CONFIG_DIR CLAUDE_CODE_OAUTH_TOKEN
 
 # Inputs, plus a secret beside them that must never reach the packet.
 mkdir -p "$W/in/work/sub" "$W/in/assign"
@@ -78,6 +83,38 @@ esc=$(printf %s "$out" | tr -cd '\033' | wc -c)
 ok "top-level link copied as a real file" 'command grep -qx "./work/top-link.md" "$r/files"'
 ok "name with & < > converts (rc=$rc)" '[ "$rc" -eq 0 ] && command grep -qx "./work/we&ird <x>.pdf" "$r/files"'
 ok "escape characters stripped from the report" '[ "$esc" -eq 0 ] && [[ $out == *"SCORE: 70"* ]]'
+ok "no token file: login config used as is" '[ "$(cat "$r/auth")" = "CFG=unset TOK=unset" ]'
+
+# 1c. Bidi overrides, C1 controls (as characters and as a raw byte) are stripped too, ordinary text survives.
+rm -rf "$W"/log/run.*
+out=$(FAKE_EXTRA=$' x\u202ey\u2066z\u0085w\x9bv é' bash "$G" "$W/in/assign" "$W/in/work/essay.md" 2>/dev/null)
+bad=$(printf %s "$out" | python3 -I -c 'import sys, re; t = sys.stdin.buffer.read(); print(len(re.findall("[\u0080-\u009f\u202a-\u202e\u2066-\u2069]", t.decode("utf-8", "replace"))) + t.count(b"\x9b"))')
+ok "bidi and C1 characters stripped" '[ "$bad" -eq 0 ] && [[ $out == *"report body xyzwv é"* || $out == *"report body xyzw"*"v é"* ]]'
+
+# 1d. With a token file: an empty config dir outside the packet, the token only in the environment.
+rm -rf "$W"/log/run.*
+printf 'fake-token-123\n' > "$W/token"; chmod 600 "$W/token"
+out=$(GRADE_TOKEN_FILE=$W/token bash "$G" "$W/in/assign" "$W/in/work/essay.md" 2>&1); rc=$?
+r=$(echo "$W"/log/run.*)
+cfg=$(sed -n 's/^CFG=\([^ ]*\) .*/\1/p' "$r/auth")
+ok "token run exits 0" '[ "$rc" -eq 0 ]'
+ok "token passed in the environment, newline trimmed" '[[ $(cat "$r/auth") == *" TOK=fake-token-123" ]]'
+ok "token never in argv" '! command grep -q fake-token "$r/argv"'
+ok "config dir is set, empty, and outside the packet" '[ "$cfg" != unset ] && [ ! -s "$r/cfgfiles" ] && [[ $cfg != "$(cat "$r/cwd")"* ]]'
+ok "config dir removed afterwards" '[ ! -e "$cfg" ]'
+printf 'bad token with spaces\n' > "$W/badtoken"
+out=$(GRADE_TOKEN_FILE=$W/badtoken bash "$G" "$W/in/assign" "$W/in/work/essay.md" 2>&1); rc=$?
+ok "malformed token file fails without printing it" '[ "$rc" -ne 0 ] && [[ $out != *"bad token"* ]]'
+
+# 1e. TERM while graders run: both graders stop and the temp folder goes.
+rm -rf "$W"/log/run.*
+FAKE_SLEEP=30 bash "$G" -n 2 "$W/in/assign" "$W/in/work/essay.md" >/dev/null 2>&1 & gp=$!
+for _ in $(seq 50); do [ "$(compgen -G "$W/log/run.*/pid" | wc -l)" -eq 2 ] && break; sleep 0.1; done
+tdir=$(dirname "$(dirname "$(cat "$(compgen -G "$W/log/run.*/cwd" | head -1)")")")   # cwd is <tmp>/pN/grade.X
+kill -TERM "$gp"; wait "$gp" 2>/dev/null; sleep 0.3
+alive=0; for p in "$W"/log/run.*/pid; do kill -0 "$(cat "$p")" 2>/dev/null && alive=$((alive+1)); done
+ok "TERM stops both graders" '[ "$alive" -eq 0 ]'
+ok "TERM removes the temp folder ($tdir)" '[[ $tdir == /tmp/grade.* ]] && [ ! -e "$tdir" ]'
 
 # 2. -n 2: two separate runs and a score summary.
 rm -rf "$W"/log/run.*
