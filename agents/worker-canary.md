@@ -16,7 +16,7 @@ hooks:
     - matcher: "Edit|Write|NotebookEdit"
       hooks:
         - type: command
-          command: "python3 -I \"$HOME/.claude/hooks/sandbox_wrap.py\" || echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"sandbox_wrap failed to run, so this call was refused\"}}'"
+          command: "python3 -I \"$HOME/.claude/hooks/sandbox_wrap.py\" --role worker-canary || echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"sandbox_wrap failed to run, so this call was refused\"}}'"
           timeout: 20
           onFailure: block
     - matcher: "SubagentHandback"

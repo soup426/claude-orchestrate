@@ -15,13 +15,25 @@ back, as plain files.
 Exit 0 when done, 2 when refused. Never run anything from the copy: it is untrusted.
 """
 import os, re, shutil, stat, subprocess, sys, tempfile, time
+from typing import NoReturn
 
 PREFIX = "/var/tmp/orchestrate-copy-"
+MAX_FILE = 50 << 20   # a named file over 50 MiB is refused: back reads each one whole
 
 
-def die(msg):
+def die(msg) -> NoReturn:
     print(f"copy_repo: {msg}", file=sys.stderr)
     sys.exit(2)
+
+
+def show(rel):
+    """A path from the untrusted copy, printed for the orchestrator: escaped, so a name cannot start a line of its own."""
+    return rel if rel.isprintable() else rel.encode("unicode_escape").decode("ascii")
+
+
+def remove(copy):
+    subprocess.run(["chmod", "-R", "u+rwx", "--", copy], capture_output=True)   # the canary may have locked a directory
+    shutil.rmtree(copy, ignore_errors=True)
 
 
 def make(repo, task):
@@ -30,18 +42,24 @@ def make(repo, task):
     repo = os.path.realpath(repo)
     if not os.path.isdir(repo):
         die(f"{repo} is not a directory")
-    copy = tempfile.mkdtemp(prefix=f"{os.path.basename(PREFIX)}{time.strftime('%Y%m%d-%H%M%S')}-{task}-",
-                            dir=os.path.dirname(PREFIX))   # mode 0700
-    r = subprocess.run(["cp", "-a", "--reflink=auto", "--", repo + "/.", copy + "/"], capture_output=True, text=True)
-    if r.returncode:
-        shutil.rmtree(copy, ignore_errors=True)
-        die(f"cp failed: {r.stderr.strip()}")
-    for root, dirs, files in os.walk(copy):
-        for name in [x for x in dirs + files if x == ".git"]:
-            p = os.path.join(root, name)
-            shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.unlink(p)
-        dirs[:] = [x for x in dirs if x != ".git"]
-    os.chmod(copy, 0o700)   # cp -a copied the repo's own mode onto it
+    try:
+        copy = tempfile.mkdtemp(prefix=f"{os.path.basename(PREFIX)}{time.strftime('%Y%m%d-%H%M%S')}-{task}-",
+                                dir=os.path.dirname(PREFIX))   # mode 0700
+    except OSError as e:
+        die(f"could not make the copy: {e}")
+    try:
+        r = subprocess.run(["cp", "-a", "--reflink=auto", "--", repo + "/.", copy + "/"], capture_output=True, text=True)
+        if r.returncode:
+            raise OSError(f"cp failed: {r.stderr.strip()}")
+        for root, dirs, files in os.walk(copy):
+            for name in [x for x in dirs + files if x == ".git"]:
+                p = os.path.join(root, name)
+                shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.unlink(p)
+            dirs[:] = [x for x in dirs if x != ".git"]
+        os.chmod(copy, 0o700)   # cp -a copied the repo's own mode onto it
+    except OSError as e:
+        remove(copy)   # never leave a half-made copy, which might still hold a .git
+        die(f"could not make the copy: {e}")
     print(copy)
 
 
@@ -82,21 +100,27 @@ def plan(copy, repo, f):
         if k not in (None, stat.S_IFDIR):
             die(f"refused '{f}': {'/'.join(parts[:i])} is not a directory in the repo")
     sk, sst = kind(src)
-    dk, _ = kind(dst)
+    dk, dst_st = kind(dst)
     if dk not in (None, stat.S_IFREG):
         die(f"refused '{f}': in the repo it is not a regular file")
     if sk is None:
         return ("delete", dst) if dk else ("none",)
     if sk != stat.S_IFREG:
         die(f"refused '{f}': in the copy it is not a regular file")
-    return ("write", src, dst, 0o755 if sst.st_mode & 0o100 else 0o644)
+    if sst.st_size > MAX_FILE:
+        die(f"refused '{f}': over {MAX_FILE >> 20} MiB")
+    # Read and write bits stay the repo file's own (0644 for a new file); only the exec bit, which git tracks, comes
+    # from the copy, given wherever read is.
+    base = stat.S_IMODE(dst_st.st_mode) & 0o666 if dst_st else 0o644
+    mode = base | ((base & 0o444) >> 2 if sst.st_mode & 0o100 else 0)
+    return ("write", src, dst, mode)
 
 
 def differs(copy, repo, named):
     """Paths that differ between copy and repo (type, size or mtime; cp -a kept the mtimes), not in named. Informational:
     a change that keeps size and mtime is missed. shortcut: one walk of each tree; fine for repos, slow on huge ones."""
     out, seen = [], set()
-    for root, dirs, files in os.walk(copy, onerror=lambda e: out.append(f"unreadable: {os.path.relpath(e.filename, copy)}")):
+    for root, dirs, files in os.walk(copy, onerror=lambda e: out.append(f"unreadable: {show(os.path.relpath(e.filename, copy))}")):
         for name in dirs + files:
             p = os.path.join(root, name)
             rel = os.path.relpath(p, copy)
@@ -108,7 +132,7 @@ def differs(copy, repo, named):
                 continue   # gone since the listing
             if b is None or stat.S_IFMT(a.st_mode) != stat.S_IFMT(b.st_mode) or (
                     stat.S_ISREG(a.st_mode) and (a.st_size, a.st_mtime_ns) != (b.st_size, b.st_mtime_ns)):
-                out.append(f"not copied: {rel}")
+                out.append(f"not copied: {show(rel)}")
                 if stat.S_ISDIR(a.st_mode):
                     dirs[:] = [x for x in dirs if os.path.join(root, x) != p]   # a new directory: list it once
     for root, dirs, files in os.walk(repo):
@@ -116,7 +140,7 @@ def differs(copy, repo, named):
         for name in files:
             rel = os.path.relpath(os.path.join(root, name), repo)
             if rel not in seen and rel not in named:
-                out.append(f"not in the copy (left as is): {rel}")
+                out.append(f"not in the copy (left as is): {show(rel)}")
     return out
 
 
@@ -124,13 +148,17 @@ def back(copy, repo, files):
     if not files:
         die("name the files to copy back (the brief's Files)")
     copy, repo = os.path.normpath(copy), os.path.realpath(repo)
-    st = os.lstat(copy) if copy.startswith(PREFIX) else None
-    if not st or os.path.realpath(copy) != copy or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+    st = os.lstat(copy) if copy.startswith(PREFIX) and os.path.dirname(copy) == os.path.dirname(PREFIX) else None
+    if (not st or os.path.realpath(copy) != copy or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid()
+            or st.st_mode & 0o077):
         die(f"{copy} is not a copy made by copy_repo.py make")
     if not os.path.isdir(repo):
         die(f"{repo} is not a directory")
     files = [f[len(repo) + 1:] if f.startswith(repo + "/") else f for f in files]
-    steps = [plan(copy, repo, f) for f in files]   # every file judged before anything is written
+    try:
+        steps = [plan(copy, repo, f) for f in files]   # every file judged before anything is written
+    except OSError as e:   # a directory the canary locked, say
+        die(f"refused: {e}")
     for f, s in zip(files, steps):
         if s[0] == "write":
             _, src, dst, mode = s

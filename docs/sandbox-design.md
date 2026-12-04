@@ -128,12 +128,18 @@ when named. `worker` itself still passes through untouched until the canary has 
   first line counts, since later lines can quote untrusted text. Another canary's copy is read-only, so tasks cannot
   touch each other's work.
 - Back into the repo: `copy_repo.py back <copy> <repo> <Files>` copies only the brief's Files, as plain files with the
-  exec bit kept, and deletes a named File the copy no longer has. It refuses, writing nothing, when any name is not a
-  plain path inside the repo, is under `.git`, goes through a symlink in the copy or the repo, or is not a regular file.
-  It then lists every other path that differs ("not copied: ...", "unreadable: ...", "not in the copy"), by type, size
-  and mtime, for the reviewer's scope check. That list is information only: what reaches the repo is decided by the
-  Files list, not by the list's completeness. The orchestrator re-runs the Check in the repo and never runs anything
-  in the copy, then deletes it.
+  repo file's read and write bits kept and the exec bit taken from the copy, and deletes a named File the copy no
+  longer has. It refuses, writing nothing, when the copy is not one `make` would have made (directly in `/var/tmp`,
+  ours, mode 0700), or when any name is not a plain path inside the repo, is under `.git`, goes through a symlink in
+  the copy or the repo, sits in a directory the canary locked, is over 50 MiB, or is not a regular file. It then lists
+  every other path that differs ("not copied: ...", "unreadable: ...", "not in the copy"), by type, size and mtime,
+  for the reviewer's scope check, with names escaped so a crafted file name cannot print a line of its own. That list
+  is information only: what reaches the repo is decided by the Files list, not by the list's completeness. The
+  orchestrator reads the diff of the returned Files before it runs anything (they now run unsandboxed: a returned
+  `conftest.py` or Makefile runs at the Check), re-runs the Check in the repo, never runs anything in the copy, and
+  deletes it with `chmod -R u+rwx` first, since the canary may have locked a directory.
+- The canary's session directory and scratchpad are writable to it and shared with the main session and the other
+  agents. The main session must never run a file from them, only read it.
 - Why a copy: two earlier designs let the canary write the real repo and tried to keep code that runs later
   (`.git/config` with `core.fsmonitor`, `.git/hooks`, `.claude/settings.json`) out of it. Making all of `~/Projects`
   writable failed first: runtime code is symlinked into `~/Projects` on this machine (a live main-session hook, tools
@@ -150,10 +156,13 @@ when named. `worker` itself still passes through untouched until the canary has 
   `hooks/sandbox_systemd_run.sh` is bound over `systemd-run` there and runs the command after `--`; the whole sandbox
   is already in the cap's scope. Any other form exits 2 with the reason.
 - Edit, Write and NotebookEdit run in Claude Code's process, so bwrap cannot cover them: the canary's frontmatter runs
-  `sandbox_wrap.py` on them, which denies a path that goes through any symlink or lies outside its copy and its
-  session directories, or inside a hidden one. Inside, it gives no decision, so the normal permission flow still
-  judges the edit. If the script fails to run, the hook command's fallback denies, and the entry has `timeout: 20`
-  and `onFailure: block`, like the settings entry, so a hook that hangs blocks instead of failing open.
+  `sandbox_wrap.py --role worker-canary` on them, which denies a path that is not spelled as its plain real path (no
+  symlink anywhere, no `.`, `..` or `//`; it judges the string the writer gets, since normalising `link/../x` first
+  would hide a link the kernel follows), lies outside its copy and its session directories, or is inside a hidden
+  one. Inside, it gives no decision, so the normal permission flow still judges the edit. With `--role`, input that
+  is unreadable or names another agent is denied, where the settings entry passes it (it must never block the main
+  session). If the script fails to run, the hook command's fallback denies, and the entry has `timeout: 20` and
+  `onFailure: block`, like the settings entry, so a hook that hangs blocks instead of failing open.
   The write itself runs later in Claude Code's own process, unsandboxed, so a link swapped in between the check and
   the write would send it anywhere (a security probe won that race 3 times in 40 with a background Bash loop). So the
   canary may not run Bash in the background, and a path with a link in it is refused rather than resolved. No other

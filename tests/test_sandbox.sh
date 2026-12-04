@@ -278,6 +278,13 @@ ok "worker-canary: an installed hook that links into its copy refuses to run" "$
 rm -rf "$VC/h"
 mkdir -p "$VC/realdir"; ln -s realdir "$VC/ldir"
 ok "worker-canary: Write through a symlinked directory, even inside its copy, is denied" "$(tool worker-canary Write "{\"file_path\":\"$VC/ldir/f\"}")" deny
+ln -s "$F/Projects" "$VC/odir"
+ok "worker-canary: a .. after a symlink out of its copy is denied (normalising would hide the link)" "$(tool worker-canary Write "{\"file_path\":\"$VC/odir/../zz\"}")" deny
+ok "worker-canary: a path spelled with ./ or // is denied" "$(tool worker-canary Write "{\"file_path\":\"$VC/./b.py\"}")$(tool worker-canary Write "{\"file_path\":\"$VC//b.py\"}")" denydeny
+rm "$VC/odir"
+ok "worker-canary: its frontmatter hook denies input without an agent id" "$(echo '{"tool_name":"Write","tool_input":{"file_path":"/x"}}' | HOME=$F python3 -I "$H" --role worker-canary | jq -r .hookSpecificOutput.permissionDecision)" deny
+ok "worker-canary: ... and input that is not JSON" "$(echo 'not json' | HOME=$F python3 -I "$H" --role worker-canary | jq -r .hookSpecificOutput.permissionDecision)" deny
+ok "worker-canary: ... and another agent's input" "$(jq -n '{agent_id:"a1",agent_type:"reviewer",tool_name:"Write",tool_input:{file_path:"/x"}}' | HOME=$F python3 -I "$H" --role worker-canary | jq -r .hookSpecificOutput.permissionDecision)" deny
 bg=$(jq -n --arg s "$sid" --arg t "$F/.claude/projects/$proj/$sid.jsonl" '{session_id:$s, transcript_path:$t, tool_name:"Bash", tool_input:{command:"sleep 1", run_in_background:true}, agent_id:"a1", agent_type:"worker-canary"}' | HOME=$F python3 -I "$H" | jq -r .hookSpecificOutput.permissionDecision)
 ok "worker-canary: background Bash is denied" "$bg" deny
 ok "worker: Write still passes untouched" "$(tool worker Write "{\"file_path\":\"$F/.bashrc\"}")" none

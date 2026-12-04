@@ -179,9 +179,11 @@ def check_write_tool(ti, cwd, d):
     hidden = hidden_paths()
     inside = lambda p, roots: any(p == r or p.startswith(r + "/") for r in roots)
     for f in fs:
-        p = os.path.normpath(os.path.join(cwd, os.path.expanduser(f)))
-        if os.path.realpath(p) != p:   # a link could be flipped between this check and the write, which runs unsandboxed
-            out("deny", f"sandbox_wrap: writing {p} is refused: the path goes through a symlink; write the real path")
+        p = os.path.join(cwd, os.path.expanduser(f))
+        # Judge the string the writer gets: normalising "link/../x" first would hide the link the kernel follows.
+        # And no symlink at all: a link could be flipped between this check and the write, which runs unsandboxed.
+        if os.path.normpath(p) != p or os.path.realpath(p) != p:
+            out("deny", f"sandbox_wrap: writing {p} is refused: give the plain real path, with no symlink, . or .. in it")
         if not inside(p, ok) or inside(p, hidden):
             out("deny", f"sandbox_wrap: writing {p} is refused: this agent writes only in its copy of the repo (the"
                 " Copy: line of its prompt) and its scratchpad, never a hidden credential path")
@@ -262,11 +264,18 @@ def ssh_config_copy():
 
 
 def main():
+    # From an agent's own frontmatter (--role <type>) the hook knows whose call it is, so input that does not say so
+    # is refused. From settings.json it serves every session, and must never block the main session.
+    forced = sys.argv[2] if sys.argv[1:2] == ["--role"] and len(sys.argv) > 2 else None
     try:
         d = json.load(sys.stdin)
         role = d.get("agent_type") if d.get("agent_id") else None
     except Exception:
+        if forced:
+            out("deny", f"sandbox_wrap ({forced}): unreadable hook input, so the call was refused")
         sys.exit(0)          # not hook input at all: nothing to wrap, and the main session must never be blocked
+    if forced and role != forced:
+        out("deny", f"sandbox_wrap ({forced}): the hook input names {role!r}, not {forced!r}, so the call was refused")
     if role not in NET:
         sys.exit(0)
     try:
