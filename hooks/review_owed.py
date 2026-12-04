@@ -83,21 +83,36 @@ def targets(cmd):   # files a command writes: redirect targets, tee args, sed -i
     return [expand(x) for x in out]
 last_edit = last_review = -1
 n = 0   # counts tool calls in order, so two calls in one message keep their order
+call_index = {}   # tool_use id -> n, so a Bash result's changed files count at its call's place
 for line in open(path, errors="replace"):
     try:
         e = json.loads(line)
     except ValueError:
         continue
-    if e.get("isSidechain"):
+    if not isinstance(e, dict) or e.get("isSidechain"):
         continue
-    c = e.get("message", {}).get("content")
+    m = e.get("message")
+    c = m.get("content") if isinstance(m, dict) else None
     if not isinstance(c, list):
         continue
+    r = e.get("toolUseResult")
+    bed = r.get("bashEditDiff") if isinstance(r, dict) else None
+    changed = bed.get("changedFiles") if isinstance(bed, dict) else None
+    if isinstance(changed, list) and any(isinstance(f, str) and f.startswith(roots) and code(f) for f in changed):
+        # The Bash tool's own list of files a command changed (bashEditDiffEnabled, on in auto mode): exact where the
+        # command text below is a guess.
+        for b in c:
+            tid = b.get("tool_use_id") if isinstance(b, dict) and b.get("type") == "tool_result" else None
+            if isinstance(tid, str) and tid in call_index:
+                last_edit = max(last_edit, call_index[tid])
     for b in c:
-        if b.get("type") != "tool_use":
+        if not isinstance(b, dict) or b.get("type") != "tool_use":
             continue
         n += 1
-        i = b.get("input") or {}
+        if isinstance(b.get("id"), str):
+            call_index[b["id"]] = n
+        i = b.get("input")
+        i = i if isinstance(i, dict) else {}
         f = str(i.get("file_path") or i.get("notebook_path") or "")
         if b.get("name") in ("Edit", "Write", "MultiEdit", "NotebookEdit") and f.startswith(roots) and code(f):
             last_edit = n

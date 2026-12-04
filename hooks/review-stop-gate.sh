@@ -4,7 +4,8 @@
 # and Bash commands that name such a path with a write (`sed -i`, `>`, `tee`, `cp`, `mv`). A nudge: it blocks again only
 # when a newer change appears than the one it last blocked on, never on a re-stop (stop_hook_active), and every error
 # or missing input lets the session stop. Docs (.md, .txt) do not count.
-# shortcut: Bash writes through relative paths or variables are not seen; upgrade if a real run slips through.
+# Bash writes the command text hides (relative paths, variables) are seen through the Bash result's changedFiles,
+# which Claude Code fills when bashEditDiffEnabled is on (the default in auto mode).
 in=$(cat)
 [ "$(jq -r '.stop_hook_active // false' <<<"$in" 2>/dev/null)" = true ] && exit 0
 [ -n "$(jq -r '.agent_id // empty' <<<"$in" 2>/dev/null)" ] && exit 0

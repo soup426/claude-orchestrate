@@ -8,7 +8,7 @@ What you get:
 - **Six agents**: `inspector` (read-only live probes of your own hosts and services over already-open SSH connections and read-only MCP tools; returns the command behind each fact), `verifier` (end-to-end: a page in headless Playwright, a CLI's real output, a host checked over read-only SSH, one capped live call), `researcher` (read-only, verifies external facts before the plan is split, every claim sourced), `worker` (one bounded change, limited to the files in its brief), `reviewer` (read-only, PASS or FAIL with `path:line` findings; may run the code under review, which happens inside a sandbox with no network and a read-only disk) and `security` (read-only: gitleaks, secrets in code and output, your private names from a local terms file, and secure-coding checks; runs on security-sensitive tasks and before anything is pushed public, published or posted).
 - **`decide` skill**: for "which of these should I pick?" questions. It commits to an instinct and criteria before looking anything up, checks memory and facts, steelmans and attacks each option, optionally asks an advisor model, and returns one decision with what would flip it.
 - **`reflect` skill**: run at the end of an orchestrate run that had a FAIL round, a failed or blocked worker, a takeover or a correction from you. It turns what cost time into at most three proposed skill edits, written as markdown files in `~/.claude/skill-proposals/` for you to review. It never edits skills itself.
-- **Hooks** that enforce what prose cannot (a bubblewrap sandbox for the five read-only agents and Explore, a read-only allow-list for host probes, a small text guard for the worker, a report gate, and three optional main-session gates: memory cap with a host-write check, review at stop, and a credential check; see Design), and a systemd slice that caps total memory for test and build runs.
+- **Hooks** that enforce what prose cannot (a bubblewrap sandbox for the five read-only agents and Explore, a read-only allow-list for host probes, a small text guard for the worker, a report gate, and a PermissionDenied logger that records auto mode denials (no tool input), and three optional main-session gates: memory cap with a host-write check, review at stop, and a credential check; see Design), and a systemd slice that caps total memory for test and build runs.
 
 ## Design, and why
 
@@ -48,7 +48,7 @@ git clone <this repo> && cd claude-orchestrate
 
 It never edits `settings.json` or `CLAUDE.md`. It prints two snippets (also in `snippets/`) for you to add by hand:
 
-1. `snippets/CLAUDE.md`: the routing rules (use `decide` for choices, cap every test run, route plans to `orchestrate`, route research to the `researcher`).
+1. `snippets/CLAUDE.md`: the routing rules (use `decide` for choices, cap every test run, route plans to `orchestrate`, route multi-source research to the `researcher`).
 2. `snippets/settings.json`: merge into your `~/.claude/settings.json`.
    - `CLAUDE_CODE_SUBAGENT_MODEL` plus `CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1` put every subagent on Sonnet and ignore any `model` the planner passes. This is what keeps the `orchestrate` rule "never Haiku" true.
    - `advisorModel` enables the advisor tool for the main session. `fable` is the author's value; run `/advisor` to see what you can use, or omit the key.
@@ -121,7 +121,7 @@ After installing, `bash scripts/check_drift.sh` compares your `~/.claude` with t
 
 ## Uninstall
 
-Remove what `install.sh` listed: `~/.claude/agents/{researcher,inspector,worker,reviewer,security,verifier}.md`, `~/.claude/security/private-terms.txt`, `~/.claude/skills/{orchestrate,decide,reflect}/`, `~/.claude/hooks/agent-{bash-guard,report-gate}.sh`, `~/.claude/hooks/sandbox_wrap.py`, `~/.claude/hooks/main-bash-cap-gate.sh`, `~/.claude/hooks/review-stop-gate.sh`, `~/.claude/hooks/inspector_guard.py`, `~/.claude/hooks/review_owed.py`, `~/.claude/hooks/{credential_gate,grafana_api_guard,web_allow}.py`, `~/.claude/orchestrate/`, `~/.config/systemd/user/orchestrate.slice` (then `systemctl --user daemon-reload`), plus the snippets you added to `CLAUDE.md` and `settings.json`. Run state in `~/.local/state/orchestrate/` and proposals in `~/.claude/skill-proposals/` are yours to keep or delete.
+Remove what `install.sh` listed: `~/.claude/agents/{researcher,inspector,worker,reviewer,security,verifier}.md`, `~/.claude/security/private-terms.txt`, `~/.claude/skills/{orchestrate,decide,reflect}/`, `~/.claude/hooks/agent-{bash-guard,report-gate}.sh`, `~/.claude/hooks/sandbox_wrap.py`, `~/.claude/hooks/main-bash-cap-gate.sh`, `~/.claude/hooks/review-stop-gate.sh`, `~/.claude/hooks/inspector_guard.py`, `~/.claude/hooks/review_owed.py`, `~/.claude/hooks/{credential_gate,grafana_api_guard,web_allow,permission_denied_log}.py`, `~/.claude/orchestrate/`, `~/.config/systemd/user/orchestrate.slice` (then `systemctl --user daemon-reload`), plus the snippets you added to `CLAUDE.md` and `settings.json`. Run state in `~/.local/state/orchestrate/` and proposals in `~/.claude/skill-proposals/` are yours to keep or delete.
 
 ## License
 

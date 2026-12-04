@@ -49,6 +49,19 @@ t block "cp into ~/Projects" s39 "bsh \"cp /tmp/x.py $P/x.py\""
 t allow "cp out of ~/Projects" s40 "bsh \"cp $P/x.py /tmp/x.py\""
 t block "append redirect, no space" s41 "bsh \"echo x >>$P/a.py\""
 t allow "reviewed after the change" s38 "edit Edit $P/a.py; rev"
+# The Bash tool's own changed-file list (toolUseResult.bashEditDiff.changedFiles) counts, whatever the command text says
+bid() { jq -cn --arg c "$1" --arg id "$2" '{type:"assistant",message:{content:[{type:"tool_use",id:$id,name:"Bash",input:{command:$c}}]}}'; }
+bres() { jq -cn --arg id "$1" --arg f "$2" '{type:"user",message:{content:[{type:"tool_result",tool_use_id:$id,content:"ok"}]},toolUseResult:{stdout:"",bashEditDiff:{files:[],changedFiles:[$f]}}}'; }
+t block "a write the text cannot show, listed in changedFiles" s42 "bid 'f=a.py; python3 w.py \$f' t1; bres t1 $P/a.py"
+t allow "changedFiles of docs only" s43 "bid 'python3 w.py' t1; bres t1 $P/README.md"
+t allow "changedFiles outside the roots" s44 "bid 'python3 w.py' t1; bres t1 /tmp/x.py"
+t allow "reviewer after a changedFiles write" s45 "bid 'python3 w.py' t1; bres t1 $P/a.py; rev"
+t block "a changedFiles write after the reviewer" s46 "rev; bid 'python3 w.py' t2; bres t2 $P/a.py"
+t allow "a result with no matching call is ignored" s47 "bres t9 $P/a.py"
+# Odd transcript shapes must not crash the scan: a crash silences the gate for the whole session
+t block "bashEditDiff as a string, then a real edit" s48 "bid x t1; echo '{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\"}]},\"toolUseResult\":{\"bashEditDiff\":\"odd\"}}'; edit Edit $P/a.py"
+t block "an unhashable tool_use_id, then a real edit" s49 "bid x t1; echo '{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":[1]}]},\"toolUseResult\":{\"bashEditDiff\":{\"changedFiles\":[\"$P/a.py\"]}}}'; edit Edit $P/b.py"
+t block "message as a string, then a real edit" s50 "echo '{\"type\":\"user\",\"message\":\"odd\"}'; edit Edit $P/a.py"
 # Bash write forms (quoted targets, fd redirects, prefixes, -t) count; reads do not
 k=50
 while IFS= read -r c; do k=$((k+1)); t block "write form: $c" "s$k" "bsh $(printf '%q' "$c")"; done <<EOF

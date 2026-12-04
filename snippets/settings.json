@@ -17,6 +17,17 @@
           }
         ]
       }
+    ],
+    "PermissionDenied": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$HOME/.claude/hooks/permission_denied_log.py\"",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }
