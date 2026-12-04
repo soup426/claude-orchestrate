@@ -121,6 +121,6 @@ for line in open(path, errors="replace"):
             if any(t.startswith(roots) and code(t) for t in targets(cmd)):
                 last_edit = n
         if (b.get("name") == "Agent" and i.get("subagent_type") == "reviewer"
-                and not re.search(r"(?m)^\s*Mode:\s*plan\b", str(i.get("prompt") or ""))):   # a plan check reviews no code
+                and not re.search(r"(?mi)^\s*Mode:\s*plan\b", str(i.get("prompt") or ""))):   # a plan check reviews no code
             last_review = n
 print(last_edit if last_edit > last_review else "no")
