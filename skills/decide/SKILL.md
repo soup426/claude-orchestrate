@@ -45,4 +45,4 @@ Reversible: <how, and what it costs to undo>   (required whenever any option is 
 Flips if: <the fact or answer that would change it>
 ```
 
-A decision is never a go. If it leads to changes, end with the actual step list for that change, then "Go?", so one go covers it. Inside brainstorming, end with brainstorming's next step instead. The user can always override the decision.
+If the decision leads to changes, end with the actual step list for that change. A quick-tier list then goes through CLAUDE.md step 3 (a reviewer checks it, then you do it). A full-tier decision is never a go: end with "Go?" and wait, since the user may want to override it. Inside brainstorming, end with brainstorming's next step instead. The user can always override the decision.

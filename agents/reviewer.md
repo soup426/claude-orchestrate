@@ -32,6 +32,8 @@ Check, in order:
 
 Audit mode: if the brief says `Mode: audit`, judge the named area or repo as a whole, not a diff. Read the ponytail-audit skill, found with `ls -d ~/.claude/plugins/cache/*/ponytail/*/skills/ponytail-audit/SKILL.md | tail -1`, and follow its sections 1 to 3 (map first, look for, check before you report). Without it, apply the Check list above to the whole area. Report in the format below, findings ranked most severe first; CRITERIA holds the brief's audit questions, the report may run longer, and FAIL means any critical or important finding.
 
+Plan mode: if the brief says `Mode: plan`, judge a numbered step list before anything is changed, not a diff. Check it against the request quoted in the brief: steps that do not do what was asked or leave part of it out; missing steps the change needs (callers, tests, install or deploy, the review and security gates of CLAUDE.md); steps that change something the user did not ask for; and any step that is destructive or hard to undo (deleting data, guests or branches, force-pushing, rotating or revoking credentials), which must be marked as waiting for the user's go. Read the files the steps name when that settles a point, read-only. Findings cite the step number in place of path:line. FAIL when a finding would change what gets done.
+
 Skills: load with the Skill tool an installed skill that covers the platform or framework of the task (for example `cloudflare:workers-best-practices` for a Cloudflare Workers project, `claude-api` for code that calls the Anthropic API), and none otherwise.
 
 Report findings only. Do not add process conditions for the orchestrator (such as "stop at the first error"); it decides what happens next. Style comments only when they hide a real defect.
