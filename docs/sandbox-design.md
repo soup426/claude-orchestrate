@@ -96,7 +96,7 @@ package installs, and the remote half of ssh (`inspector_guard.py`, since the sa
   script fails, so a broken hook can block subagent commands but never the main session.
 - One live smoke run (`scripts/smoke.sh`): three reviewers ran 6 sandboxed commands with 0 refusals; the same task
   on the old guard gave 8 false refusals in one reviewer.
-- Not done: a worker sandbox (the other two open questions stay open), and a live ssh test of the inspector and
+- Not done then: a worker sandbox (in trial since 2026-12-03, see "Worker canary" below), and a live ssh test of the inspector and
   verifier paths against real hosts (covered only by `tests/test_sandbox.sh` with fake sockets).
 - Limit of the three roles that keep the host network: abstract unix sockets (for example an X11 socket) stay
   reachable, and readable files such as ssh keys can be sent out. Only reviewer and security are cut off.
@@ -110,3 +110,50 @@ package installs, and the remote half of ssh (`inspector_guard.py`, since the sa
   and gives it to hooks as `scratchpad_dir`. The hook binds it writable for Bash, after checking that it has that layout,
   is a directory of ours and has no symlink in its path, so the "scratchpad is writable" in the agent prompts holds again
   and agents see the files the main session puts there. An input that fails the check is ignored, not trusted.
+
+## Worker canary (2026-12-03)
+
+The worker sandbox is in trial as a separate agent, `worker-canary`, a copy of the worker that the planner uses only
+when named. `worker` itself still passes through untouched until the canary has done real orchestrate tasks.
+
+- Settled the two open questions: no network (`--unshare-net`; the worker's prompt already forbids installs), and
+  nothing under `$XDG_RUNTIME_DIR` (it stays an empty tmpfs).
+- Writable: all of `~/Projects` (the hook input does not say which repo the worker owns), this session's directories,
+  and `/var/tmp/orchestrate-copy-*` build copies that are ours and not symlinks. Hidden files and daemon sockets inside
+  `~/Projects` stay masked, because those binds come after the writable ones (sockets are found to depth 5 under
+  `$HOME`, as for the other roles, so a deeper one stays reachable). Masks are computed when the call starts, so a
+  hidden file created during the call is not masked.
+- Read-only inside the writable directories: every `.git` (a directory, or the file of a worktree) and every `.claude`,
+  at any depth outside `node_modules`, `.venv`, `venv`, `target` and `__pycache__` (about 0.2s per call for ~165 of
+  them here). Code there runs later, unsandboxed: `core.fsmonitor` in `.git/config` runs on a plain `git status`, and
+  `.git/hooks` and `.claude/settings.json` hooks run in the main session. Read-only git still works.
+- The hook refuses to run for the canary from a directory the canary can write (a settings entry pointing at a repo
+  checkout under `~/Projects` instead of `~/.claude/hooks`), since the canary could then rewrite its own sandbox.
+- The worker types the memory cap, but `systemd-run --user` cannot reach a user bus inside the sandbox.
+  `hooks/sandbox_systemd_run.sh` is bound over `systemd-run` there and runs the command after `--`; the whole sandbox
+  is already in the cap's scope. Any other form exits 2 with the reason.
+- Edit, Write and NotebookEdit run in Claude Code's process, so bwrap cannot cover them: the canary's frontmatter runs
+  `sandbox_wrap.py` on them, which denies a path (symlinks resolved) outside the writable directories, inside a
+  hidden one, or with a `.git` or `.claude` component. Inside, it gives no decision, so the normal permission flow
+  still judges the edit. If the script fails to run, the hook command's fallback denies. Known limit: the symlink
+  check is not atomic, so a Bash call running in parallel could swap a link in after the check.
+- Trade-off: like the read-only roles, the canary's Bash calls get an explicit allow and skip the auto mode
+  classifier. The sandbox replaces most of that review: no network, the credential files in HIDDEN and hidden-paths
+  masked, and writes limited to `~/Projects`, with `.git` and `.claude` read-only. `agent-bash-guard.sh` still runs
+  on the original text. What it does not replace:
+  - The canary can change any repo under `~/Projects`, not only its own. Committed work comes back from git history;
+    uncommitted work in another repo does not.
+  - Everything not masked stays readable (other repos' `.env` files unless listed in hidden-paths), and the canary
+    can copy it into a file in some repo, which a later commit and push would publish. The per-task reviewer's SCOPE
+    line (files changed outside the brief's Files) catches this in the worker's own repo; other repos are not checked.
+  - Planted code outside `.git` and `.claude` (a Makefile, a `conftest.py`, a package script, an `.envrc`) still runs
+    when someone builds or enters that repo later, as with the unsandboxed worker.
+- Live trial (headless session, toy repo `~/Projects/AI/canary-trial`): 4 Bash calls, all 4 sandboxed, 0 classifier
+  refusals; the capped Check passed through the stand-in; a write to `$HOME` failed with "Read-only file system", a
+  fetch failed at name resolution, `~/.ssh` was empty, and a Write tool call to `$HOME` was refused by the frontmatter
+  hook. The frontmatter hook gets `agent_type` like the settings hook does.
+- Not covered yet: build tools that write caches under `~/.cache`, `~/.cargo` or `~/go` (read-only there), and
+  variables the environment allowlist drops (`GOPATH`, `JAVA_HOME`, `IDF_PATH` unless the Check sources its own
+  export script). The canary reports such failures as BLOCKED with the error, which is what the trial is for.
+- Promotion: once a few real orchestrate tasks ran on the canary without a sandbox BLOCKED, add `worker` to `NET` and
+  `WRITERS`, move the Edit and Write hook into `worker.md`, and delete `worker-canary.md`.

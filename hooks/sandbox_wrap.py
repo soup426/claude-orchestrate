@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""PreToolUse hook for Bash, Read, Grep and Glob: run the read-only agents' commands inside a bubblewrap sandbox and
-the memory cap, and keep credential files (HIDDEN plus ~/.config/orchestrate/hidden-paths) from them in both.
+"""PreToolUse hook for Bash, Read, Grep and Glob (and, from worker-canary's frontmatter, Edit and Write): run the
+read-only agents' commands inside a bubblewrap sandbox and the memory cap, and keep credential files (HIDDEN plus ~/.config/orchestrate/hidden-paths) from them in both.
 
 For the reviewer, security, researcher, inspector, verifier and Explore agents it returns "allow" with the command rewritten
 to run under systemd-run (the cap) and bwrap: the whole disk read-only, a private /tmp, no user bus, docker socket or
 ssh agent, no network unless the role needs it, and only this session's scratch directory writable. Read-only then
 holds in the kernel for whatever the command starts, so nothing here reads the command text to guess at writes.
-The main session, the worker and unknown agent types pass through untouched (exit 0, no output).
+The main session, the worker and unknown agent types pass through untouched (exit 0, no output). worker-canary (the worker
+in trial) gets the same sandbox plus ~/Projects and the orchestrate build copies writable, and its Edit and Write are held
+to those directories.
 The allow skips the permission classifier for these calls, so every error after the role is known is a deny.
 Design and probes: docs/sandbox-design.md. Tests: tests/test_sandbox.sh (they run the rewritten commands for real).
 """
 import json, os, re, shlex, shutil, stat, subprocess, sys, tempfile
 
 NET = {"reviewer": False, "security": False, "researcher": True, "inspector": True, "verifier": True,
-       "Explore": False}   # Explore: the built-in read-only search agent, which CLAUDE.md sends read-only reviews to
+       "Explore": False,   # Explore: the built-in read-only search agent, which CLAUDE.md sends read-only reviews to
+       "worker-canary": False}   # the worker in trial: also writes ~/Projects and the orchestrate build copies
+WRITERS = ("worker-canary",)
 # Credential files and dirs no sandboxed role reads; the main session and the worker keep them.
 HIDDEN = ("~/.claude/.credentials.json", "~/.git-credentials", "~/.netrc", "~/.aws", "~/.azure", "~/.config/gcloud",
           "~/.config/gh", "~/.kube", "~/.docker/config.json", "~/.npmrc", "~/.pypirc")
@@ -133,6 +137,60 @@ def check_file_tool(tool, ti, cwd, d):
     sys.exit(0)
 
 
+def writable_dirs():
+    """What a writer role may change besides its session directories: ~/Projects, and the build copies the orchestrator
+    made under /var/tmp (orchestrate-copy-*, ours and no symlink, since /var/tmp is shared)."""
+    dirs = [os.path.realpath(os.path.expanduser("~/Projects"))]
+    for name in sorted(os.listdir("/var/tmp")):
+        p = os.path.join("/var/tmp", name)
+        if name.startswith("orchestrate-copy-"):
+            try:
+                st = os.lstat(p)
+            except FileNotFoundError:
+                continue   # deleted since the listing
+            if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid():
+                dirs.append(p)
+    return [p for p in dirs if os.path.isdir(p)]
+
+
+RUNS_LATER = (".git", ".claude")   # git config and hooks, Claude Code settings: code there runs later, unsandboxed
+PRUNE = ("node_modules", ".venv", "venv", "target", "__pycache__")
+
+
+def runs_later(top):
+    """Every .git (a directory, or a file for a worktree) and .claude under top, which a writer role gets read-only.
+    shortcut: PRUNE trees are not searched (speed: 0.2s for ~/Projects without them), so a .git inside node_modules
+    stays writable to Bash; Edit and Write refuse it by path anyway. Search them too if that ever matters."""
+    found = []
+    for root, dirs, files in os.walk(top):
+        found += [os.path.join(root, x) for x in dirs + files if x in RUNS_LATER and os.path.exists(os.path.join(root, x))]   # a dangling link would fail bwrap
+        dirs[:] = [x for x in dirs if x not in RUNS_LATER and x not in PRUNE]
+    return found
+
+
+def check_write_tool(ti, cwd, d):
+    """Edit, Write, NotebookEdit for a writer role: the path, symlinks resolved, must be in a directory its Bash can
+    write too, and not a hidden one. Otherwise deny; inside, no output, so the normal permission flow decides."""
+    fs = [ti[k] for k in ("file_path", "notebook_path") if k in ti]   # every key present, so one cannot cover another
+    if not fs or not all(isinstance(f, str) and f for f in fs):
+        raise ValueError("no file path")
+    ok = writable_dirs()
+    try:
+        base = f"/tmp/claude-{os.getuid()}"
+        check_base(base)
+        sid, proj = session_ids(d)
+        ok += [f"{base}/{proj}/{sid}"] + [s for s in [trusted_scratchpad(d, base)] if s]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    hidden = hidden_paths()
+    inside = lambda p, roots: any(p == r or p.startswith(r + "/") for r in roots)
+    for p in (os.path.realpath(os.path.join(cwd, os.path.expanduser(f))) for f in fs):
+        if not inside(p, ok) or inside(p, hidden) or set(p.split("/")) & set(RUNS_LATER):
+            out("deny", f"sandbox_wrap: writing {p} is refused: this agent writes only under ~/Projects, its scratchpad"
+                " and the orchestrate build copies, never in .git or .claude, and never a hidden credential path")
+    sys.exit(0)
+
+
 def runs_ssh(cmd):
     """True when ssh is a command word: first, or right after ; & | ( ). Mentions (grep ssh, quoted text) are not."""
     try:
@@ -216,8 +274,16 @@ def main():
         sys.exit(0)
     try:
         ti = d["tool_input"]
+        here = os.path.dirname(os.path.realpath(__file__))   # the real file, so an installed symlink into a repo counts
+        if role in WRITERS and any(here == w or here.startswith(w + "/") for w in writable_dirs()):
+            out("deny", f"sandbox_wrap ({role}): this hook runs from {here}, which this agent can write; point"
+                " settings.json and the agent file at the installed copy in ~/.claude/hooks")
         if d.get("tool_name") in ("Read", "Grep", "Glob"):
             check_file_tool(d["tool_name"], ti, d.get("cwd") or os.getcwd(), d)
+        if d.get("tool_name") in ("Edit", "Write", "NotebookEdit"):
+            if role not in WRITERS:
+                out("deny", f"sandbox_wrap ({role}): this agent may not write files")
+            check_write_tool(ti, d.get("cwd") or os.getcwd(), d)
         cmd = ti["command"]
         sid, proj = session_ids(d)
         base = f"/tmp/claude-{os.getuid()}"
@@ -247,6 +313,12 @@ def main():
         if os.path.isdir(run_dir):
             b += ["--tmpfs", run_dir]                      # user bus, systemd --user, keyring, podman socket
         b += ["--setenv", "PYTHONDONTWRITEBYTECODE", "1", "--bind", scratch, scratch] + (["--bind", pad, pad] if pad else [])
+        if role in WRITERS:   # before the masks below, so hidden files and sockets inside these stay masked
+            for w in writable_dirs():
+                b += ["--bind", w, w]
+                for r in runs_later(w):
+                    b += ["--ro-bind", r, r]
+            b += ["--ro-bind", os.path.join(HERE, "sandbox_systemd_run.sh"), os.path.realpath(shutil.which("systemd-run") or "/usr/bin/systemd-run")]
         # A read-only bind does not stop connect(), and --unshare-net does not cover path sockets: every daemon
         # socket (docker, system bus, pcscd, app control sockets under $HOME) gets /dev/null bound over it.
         home, socks = os.path.expanduser("~"), socket_dir()

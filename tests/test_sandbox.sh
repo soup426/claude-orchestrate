@@ -13,7 +13,8 @@ padid=$(printf '00000%07d' $$); P=/tmp/claude-$uid/s/$padid/scratchpad; mkdir -p
 W=$(mktemp -d "$HOME/.sandbox-test-XXXXXX")           # a directory under $HOME that must stay read-only
 socks=$W/cm; mkdir -p "$socks"; : > "$socks/master-socket"
 export ORCHESTRATE_SSH_SOCKET_DIR=$socks
-trap 'rm -rf "$W" "/tmp/claude-$uid/$proj" "/tmp/claude-$uid/s/$padid" "/tmp/claude-$uid/s/9${padid:1}" "/tmp/sandbox-other-$$" "/tmp/sandbox-other-$$.d"' EXIT
+VC=/var/tmp/orchestrate-copy-sbtest-$$; VO=/var/tmp/sbtest-other-$$   # a build copy the worker may write, and a /var/tmp path it may not
+trap 'rm -rf "$W" "$VC" "$VO" "/tmp/claude-$uid/$proj" "/tmp/claude-$uid/s/$padid" "/tmp/claude-$uid/s/9${padid:1}" "/tmp/sandbox-other-$$" "/tmp/sandbox-other-$$.d"' EXIT
 
 hook() {   # $1 role ("" = main session), $2 command -> the hook's raw output; SP overrides scratchpad_dir ("" = none)
   jq -n --arg r "$1" --arg c "$2" --arg s "$sid" --arg t "$HOME/.claude/projects/$proj/$sid.jsonl" --arg sp "${SP-$P}" \
@@ -209,6 +210,51 @@ if [ -z "${ORCHESTRATE_SANDBOX_NO_CAP:-}" ]; then
   has "runs in orchestrate.slice" "$(run reviewer "cat /proc/self/cgroup")" "orchestrate.slice"
   has "cap flags" "$(wrapped reviewer "true")" "MemoryMax="
 fi
+
+# 8b. worker-canary (the worker in trial): ~/Projects and its build copies writable, the rest read-only, no network,
+# credentials hidden, and the typed memory-cap prefix runs the command directly (the whole sandbox is in the cap).
+mkdir -p "$F/Projects/r" "$VC" "$VO"; ln -sfn "$F/plain" "$F/Projects/r/out-link"
+ok "worker-canary is wrapped" "$(HOME=$F hook worker-canary "echo hi" | jq -r .hookSpecificOutput.permissionDecision)" allow
+ok "worker-canary: writes under ~/Projects" "$(HOME=$F run worker-canary "echo w > $F/Projects/r/a.py && cat $F/Projects/r/a.py"; cat "$F/Projects/r/a.py" 2>/dev/null)" "w
+w"
+HOME=$F run worker-canary "echo x > $F/x; echo x > $F/.bashrc" >/dev/null; ok "worker-canary: the rest of home is read-only" "$(ls "$F/x" "$F/.bashrc" 2>/dev/null)" ""
+HOME=$F run worker-canary "echo x >> $F/Projects/r/out-link" >/dev/null; ok "worker-canary: a symlink out of ~/Projects does not write" "$(cat "$F/plain")" ok
+ok "worker-canary: writes an orchestrate build copy" "$(HOME=$F run worker-canary "echo b > $VC/f && cat $VC/f")" b
+HOME=$F run worker-canary "echo x > $VO/f" >/dev/null; ok "worker-canary: other /var/tmp paths are read-only" "$(ls "$VO")" ""
+n=$((n+1)); [ "$(HOME=$F run worker-canary "readlink /proc/self/ns/net")" != "$host_net" ] || { fails=$((fails+1)); echo "WRONG worker-canary: shares the host network"; }
+hasnt "worker-canary: credential files do not read" "$(HOME=$F run worker-canary "cat $F/.git-credentials $F/.aws/credentials" 2>&1)" tok
+ok "worker-canary: the capped form runs its command" "$(HOME=$F run worker-canary "systemd-run --user --scope --quiet --slice=orchestrate.slice -p MemoryMax=6G -p MemorySwapMax=1G -- bash -c 'cd $F/Projects/r && echo capped'")" capped
+has "worker-canary: systemd-run without -- says why" "$(HOME=$F run worker-canary "systemd-run --user true; echo rc=\$?")" "rc=2"
+ok "reviewer still has no systemd-run" "$(HOME=$F run reviewer 'systemd-run --user --scope --quiet -- true 2>/dev/null; echo $?' | tail -1 | tr -d 0)" "1"
+ok "worker-canary: Write under ~/Projects passes" "$(tool worker-canary Write "{\"file_path\":\"$F/Projects/r/b.py\"}")" none
+ok "worker-canary: Edit of a relative path in ~/Projects passes" "$(tool worker-canary Edit '{"file_path":"b.py"}' "$F/Projects/r")" none
+ok "worker-canary: Write in the scratchpad passes" "$(tool worker-canary Write "{\"file_path\":\"$P/brief.md\"}")" none
+ok "worker-canary: Write in a build copy passes" "$(tool worker-canary Write "{\"file_path\":\"$VC/g\"}")" none
+ok "worker-canary: Edit outside ~/Projects is denied" "$(tool worker-canary Edit "{\"file_path\":\"$F/.bashrc\"}")" deny
+ok "worker-canary: Write through a symlink out of ~/Projects is denied" "$(tool worker-canary Write "{\"file_path\":\"$F/Projects/r/out-link\"}")" deny
+ok "worker-canary: .. out of ~/Projects is denied" "$(tool worker-canary Write "{\"file_path\":\"$F/Projects/r/../../x\"}")" deny
+ok "worker-canary: Write to /tmp is denied" "$(tool worker-canary Write '{"file_path":"/tmp/x"}')" deny
+ok "worker-canary: Write to other /var/tmp paths is denied" "$(tool worker-canary Write "{\"file_path\":\"$VO/f\"}")" deny
+ok "worker-canary: NotebookEdit outside is denied" "$(tool worker-canary NotebookEdit "{\"notebook_path\":\"$F/n.ipynb\"}")" deny
+ok "worker-canary: Read of a credential file is denied" "$(tool worker-canary Read "{\"file_path\":\"$F/.git-credentials\"}")" deny
+ok "worker-canary: every path key is judged, not only the first" "$(tool worker-canary NotebookEdit "{\"file_path\":\"$F/Projects/r/a\",\"notebook_path\":\"$F/n.ipynb\"}")" deny
+ok "reviewer: a write tool sent to the hook is denied" "$(tool reviewer Write "{\"file_path\":\"$P/x\"}")" deny
+has "worker-canary: an empty command after -- says why" "$(HOME=$F run worker-canary "systemd-run --user --scope -- ; echo rc=\$?")" "rc=2"
+# Code that runs later outside the sandbox (.git config and hooks, .claude settings) stays read-only inside ~/Projects.
+git -C "$F/Projects/r" init -q; mkdir -p "$F/Projects/r/.claude" "$F/Projects/r/deep/a/b/c/d/e/f/g/sub"; git -C "$F/Projects/r/deep/a/b/c/d/e/f/g/sub" init -q
+mkdir -p "$F/Projects/wt"; echo "gitdir: $F/Projects/r/.git" > "$F/Projects/wt/.git"
+HOME=$F run worker-canary "echo x >> $F/Projects/r/.git/config; echo x > $F/Projects/r/.git/hooks/post-checkout; echo x > $F/Projects/r/.claude/settings.json; echo x >> $F/Projects/wt/.git; echo x >> $F/Projects/r/deep/a/b/c/d/e/f/g/sub/.git/config" >/dev/null
+ok "worker-canary: .git, .claude and a .git file stay read-only, at any depth" "$(grep -c '^x$' "$F/Projects/r/.git/config" "$F/Projects/wt/.git" "$F/Projects/r/deep/a/b/c/d/e/f/g/sub/.git/config" | cut -d: -f2 | tr -d '\n'; ls "$F/Projects/r/.git/hooks/post-checkout" "$F/Projects/r/.claude/settings.json" 2>/dev/null)" "000"
+ok "worker-canary: read-only git still works" "$(HOME=$F run worker-canary "git -C $F/Projects/r status --short >/dev/null; echo rc=\$?")" "rc=0"
+ok "worker-canary: Write into .git is denied" "$(tool worker-canary Write "{\"file_path\":\"$F/Projects/r/.git/hooks/pre-commit\"}")" deny
+ok "worker-canary: Edit of .claude settings is denied" "$(tool worker-canary Edit "{\"file_path\":\"$F/Projects/r/.claude/settings.json\"}")" deny
+mkdir -p "$F/Projects/h"; cp "$H" "$F/Projects/h/sandbox_wrap.py"
+ok "worker-canary: a hook copy the worker could rewrite refuses to run" "$(HOME=$F H=$F/Projects/h/sandbox_wrap.py hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" deny
+mkdir -p "$F/Projects/dl" "$F/hk"; ln -s "$F/nowhere" "$F/Projects/dl/.git"
+ok "worker-canary: a dangling .git link does not break every call" "$(HOME=$F run worker-canary "echo hi")" hi
+ln -s "$F/Projects/h/sandbox_wrap.py" "$F/hk/sandbox_wrap.py"
+ok "worker-canary: an installed hook that links into ~/Projects refuses to run" "$(HOME=$F H=$F/hk/sandbox_wrap.py hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" deny
+ok "worker: Write still passes untouched" "$(tool worker Write "{\"file_path\":\"$F/.bashrc\"}")" none
 
 # 9. Failing closed: a subagent call the hook cannot process is denied, never passed through unwrapped.
 ok "broken input is denied" "$(echo '{"agent_id":"a1","agent_type":"reviewer","tool_input":"oops"}' | python3 -I "$H" | jq -r .hookSpecificOutput.permissionDecision)" deny
