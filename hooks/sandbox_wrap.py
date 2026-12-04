@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""PreToolUse hook for Bash, Read, Grep and Glob: run the read-only agents' commands inside a bubblewrap sandbox and
-the memory cap, and keep credential files (HIDDEN plus ~/.config/orchestrate/hidden-paths) from them in both.
+"""PreToolUse hook for Bash, Read, Grep and Glob (and, from worker-canary's frontmatter, Edit and Write): run the
+read-only agents' commands inside a bubblewrap sandbox and the memory cap, and keep credential files (HIDDEN plus ~/.config/orchestrate/hidden-paths) from them in both.
 
 For the reviewer, security, researcher, inspector, verifier and Explore agents it returns "allow" with the command rewritten
 to run under systemd-run (the cap) and bwrap: the whole disk read-only, a private /tmp, no user bus, docker socket or
 ssh agent, no network unless the role needs it, and only this session's scratch directory writable. Read-only then
 holds in the kernel for whatever the command starts, so nothing here reads the command text to guess at writes.
-The main session, the worker and unknown agent types pass through untouched (exit 0, no output).
+The main session, the worker and unknown agent types pass through untouched (exit 0, no output). worker-canary (the worker
+in trial) gets the same sandbox plus one directory writable, its own copy of the repo (scripts/copy_repo.py), and its Edit and Write are held
+to that copy and its scratchpad.
 The allow skips the permission classifier for these calls, so every error after the role is known is a deny.
 Design and probes: docs/sandbox-design.md. Tests: tests/test_sandbox.sh (they run the rewritten commands for real).
 """
 import json, os, re, shlex, shutil, stat, subprocess, sys, tempfile
 
 NET = {"reviewer": False, "security": False, "researcher": True, "inspector": True, "verifier": True,
-       "Explore": False}   # Explore: the built-in read-only search agent, which CLAUDE.md sends read-only reviews to
+       "Explore": False,   # Explore: the built-in read-only search agent, which CLAUDE.md sends read-only reviews to
+       "worker-canary": False}   # the worker in trial: also writes its own copy of the repo
+WRITERS = ("worker-canary",)
 # Credential files and dirs no sandboxed role reads; the main session and the worker keep them.
 HIDDEN = ("~/.claude/.credentials.json", "~/.git-credentials", "~/.netrc", "~/.aws", "~/.azure", "~/.config/gcloud",
           "~/.config/gh", "~/.kube", "~/.docker/config.json", "~/.npmrc", "~/.pypirc")
@@ -133,6 +137,59 @@ def check_file_tool(tool, ti, cwd, d):
     sys.exit(0)
 
 
+def brief_copy(d):
+    """The one directory a writer role may change: its own copy of the repo, named on the "Copy:" first line of its
+    prompt, read from its own transcript (the first line of <main transcript dir>/<session>/subagents/agent-<id>.jsonl),
+    which its sandbox cannot write. scripts/copy_repo.py makes it; it must be a directory directly in /var/tmp named
+    orchestrate-copy-*, ours, private (no group or other bits) and spelled as its real path. Raises ValueError
+    otherwise, which main() turns into a deny. Nothing in it is trusted: only the brief's Files come back, by copy_repo."""
+    aid = d.get("agent_id")
+    if not isinstance(aid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", aid):
+        raise ValueError("unexpected agent id")
+    sid, _ = session_ids(d)
+    path = os.path.join(os.path.dirname(d["transcript_path"]), sid, "subagents", f"agent-{aid}.jsonl")
+    with open(path) as f:
+        c = json.loads(f.readline()).get("message", {}).get("content")
+    if isinstance(c, list):
+        c = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and isinstance(b.get("text"), str))
+    m = re.match(r"Copy:[ \t]*(\S+)[ \t]*(?:\r?\n|$)", c if isinstance(c, str) else "")   # line 1 only: later lines may quote untrusted text
+    p = m.group(1) if m else ""
+    st = os.lstat(p) if p.startswith("/var/tmp/orchestrate-copy-") else None
+    if (not st or os.path.normpath(p) != p or os.path.realpath(p) != p or os.path.dirname(p) != "/var/tmp"
+            or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077):
+        raise ValueError("this agent's prompt must start with a line 'Copy: <its copy of the repo>', a private"
+                         " /var/tmp/orchestrate-copy-* directory made by copy_repo.py make; its sandbox writes only there")
+    return p
+
+
+def check_write_tool(ti, cwd, d):
+    """Edit, Write, NotebookEdit for a writer role: the path, with no symlink in it, must be in its copy or its session
+    directories, and not a hidden one. Otherwise deny; inside, no output, so the normal permission flow decides."""
+    fs = [ti[k] for k in ("file_path", "notebook_path") if k in ti]   # every key present, so one cannot cover another
+    if not fs or not all(isinstance(f, str) and f for f in fs):
+        raise ValueError("no file path")
+    ok = [brief_copy(d)]
+    try:
+        base = f"/tmp/claude-{os.getuid()}"
+        check_base(base)
+        sid, proj = session_ids(d)
+        ok += [f"{base}/{proj}/{sid}"] + [s for s in [trusted_scratchpad(d, base)] if s]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    hidden = hidden_paths()
+    inside = lambda p, roots: any(p == r or p.startswith(r + "/") for r in roots)
+    for f in fs:
+        p = os.path.join(cwd, os.path.expanduser(f))
+        # Judge the string the writer gets: normalising "link/../x" first would hide the link the kernel follows.
+        # And no symlink at all: a link could be flipped between this check and the write, which runs unsandboxed.
+        if os.path.normpath(p) != p or os.path.realpath(p) != p:
+            out("deny", f"sandbox_wrap: writing {p} is refused: give the plain real path, with no symlink, . or .. in it")
+        if not inside(p, ok) or inside(p, hidden):
+            out("deny", f"sandbox_wrap: writing {p} is refused: this agent writes only in its copy of the repo (the"
+                " Copy: line of its prompt) and its scratchpad, never a hidden credential path")
+    sys.exit(0)
+
+
 def runs_ssh(cmd):
     """True when ssh is a command word: first, or right after ; & | ( ). Mentions (grep ssh, quoted text) are not."""
     try:
@@ -207,17 +264,38 @@ def ssh_config_copy():
 
 
 def main():
+    # From an agent's own frontmatter (--role <type>) the hook knows whose call it is, so input that does not say so
+    # is refused. From settings.json it serves every session, and must never block the main session.
+    forced = sys.argv[2] if sys.argv[1:2] == ["--role"] and len(sys.argv) > 2 else None
     try:
         d = json.load(sys.stdin)
         role = d.get("agent_type") if d.get("agent_id") else None
     except Exception:
+        if forced:
+            out("deny", f"sandbox_wrap ({forced}): unreadable hook input, so the call was refused")
         sys.exit(0)          # not hook input at all: nothing to wrap, and the main session must never be blocked
+    if forced and role != forced:
+        out("deny", f"sandbox_wrap ({forced}): the hook input names {role!r}, not {forced!r}, so the call was refused")
     if role not in NET:
         sys.exit(0)
     try:
         ti = d["tool_input"]
+        copy = ""
+        if role in WRITERS:
+            copy = brief_copy(d)
+            here = os.path.dirname(os.path.realpath(__file__))   # the real file, so an installed symlink into a copy counts
+            if here == copy or here.startswith(copy + "/"):
+                out("deny", f"sandbox_wrap ({role}): this hook runs from {here}, which this agent can write; point"
+                    " settings.json and the agent file at the installed copy in ~/.claude/hooks")
+            if d.get("tool_name") == "Bash" and ti.get("run_in_background"):
+                out("deny", f"sandbox_wrap ({role}): background Bash is refused for this agent (it could swap a symlink"
+                    " under a parallel Edit or Write); run the command in the foreground")
         if d.get("tool_name") in ("Read", "Grep", "Glob"):
             check_file_tool(d["tool_name"], ti, d.get("cwd") or os.getcwd(), d)
+        if d.get("tool_name") in ("Edit", "Write", "NotebookEdit"):
+            if role not in WRITERS:
+                out("deny", f"sandbox_wrap ({role}): this agent may not write files")
+            check_write_tool(ti, d.get("cwd") or os.getcwd(), d)
         cmd = ti["command"]
         sid, proj = session_ids(d)
         base = f"/tmp/claude-{os.getuid()}"
@@ -247,6 +325,9 @@ def main():
         if os.path.isdir(run_dir):
             b += ["--tmpfs", run_dir]                      # user bus, systemd --user, keyring, podman socket
         b += ["--setenv", "PYTHONDONTWRITEBYTECODE", "1", "--bind", scratch, scratch] + (["--bind", pad, pad] if pad else [])
+        if role in WRITERS:   # before the masks below, so hidden files and sockets inside these stay masked
+            b += ["--bind", copy, copy]   # its own mount: the copy cannot be renamed or replaced from inside (EBUSY)
+            b += ["--ro-bind", os.path.join(HERE, "sandbox_systemd_run.sh"), os.path.realpath(shutil.which("systemd-run") or "/usr/bin/systemd-run")]
         # A read-only bind does not stop connect(), and --unshare-net does not cover path sockets: every daemon
         # socket (docker, system bus, pcscd, app control sockets under $HOME) gets /dev/null bound over it.
         home, socks = os.path.expanduser("~"), socket_dir()

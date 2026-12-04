@@ -13,7 +13,8 @@ padid=$(printf '00000%07d' $$); P=/tmp/claude-$uid/s/$padid/scratchpad; mkdir -p
 W=$(mktemp -d "$HOME/.sandbox-test-XXXXXX")           # a directory under $HOME that must stay read-only
 socks=$W/cm; mkdir -p "$socks"; : > "$socks/master-socket"
 export ORCHESTRATE_SSH_SOCKET_DIR=$socks
-trap 'rm -rf "$W" "/tmp/claude-$uid/$proj" "/tmp/claude-$uid/s/$padid" "/tmp/claude-$uid/s/9${padid:1}" "/tmp/sandbox-other-$$" "/tmp/sandbox-other-$$.d"' EXIT
+VC=/var/tmp/orchestrate-copy-sbtest-$$; VO=/var/tmp/sbtest-other-$$   # a build copy the worker may write, and a /var/tmp path it may not
+trap 'rm -rf "$W" "$VC" "$VO" "/tmp/claude-$uid/$proj" "/tmp/claude-$uid/s/$padid" "/tmp/claude-$uid/s/9${padid:1}" "/tmp/sandbox-other-$$" "/tmp/sandbox-other-$$.d"' EXIT
 
 hook() {   # $1 role ("" = main session), $2 command -> the hook's raw output; SP overrides scratchpad_dir ("" = none)
   jq -n --arg r "$1" --arg c "$2" --arg s "$sid" --arg t "$HOME/.claude/projects/$proj/$sid.jsonl" --arg sp "${SP-$P}" \
@@ -89,7 +90,7 @@ hasnt "inspector: credential file does not read" "$(HOME=$F ORCHESTRATE_SSH_SOCK
 ok "researcher: other files stay readable" "$(HOME=$F run researcher "cat $F/plain")" ok
 # The same paths through the Read, Grep and Glob tools, which no bwrap covers.
 tool() {   # $1 role ("" = main session), $2 tool name, $3 tool_input JSON, [$4 cwd] -> permissionDecision or "none"
-  jq -n --arg r "$1" --arg t "$2" --argjson i "$3" --arg c "${4:-/tmp}" --arg s "$sid" --arg p "$HOME/.claude/projects/$proj/$sid.jsonl" --arg sp "${SP-$P}" \
+  jq -n --arg r "$1" --arg t "$2" --argjson i "$3" --arg c "${4:-/tmp}" --arg s "$sid" --arg p "$F/.claude/projects/$proj/$sid.jsonl" --arg sp "${SP-$P}" \
     '{session_id:$s, transcript_path:$p, cwd:$c, tool_name:$t, tool_input:$i} + (if $sp=="" then {} else {scratchpad_dir:$sp} end) + (if $r=="" then {} else {agent_id:"a1", agent_type:$r} end)' \
     | HOME=$F python3 -I "$H" | jq -rs '.[0].hookSpecificOutput.permissionDecision // "none"'
 }
@@ -209,6 +210,84 @@ if [ -z "${ORCHESTRATE_SANDBOX_NO_CAP:-}" ]; then
   has "runs in orchestrate.slice" "$(run reviewer "cat /proc/self/cgroup")" "orchestrate.slice"
   has "cap flags" "$(wrapped reviewer "true")" "MemoryMax="
 fi
+
+# 8b. worker-canary (the worker in trial): it writes only its own copy of the repo, the /var/tmp/orchestrate-copy-*
+# directory on the "Copy:" first line of its prompt (read from its own transcript), plus its scratchpad. Every repo,
+# other copies and the rest of the disk are read-only, no network, credentials hidden, and the typed memory-cap prefix
+# runs the command directly (the whole sandbox is in the cap). scripts/copy_repo.py brings the brief's Files back.
+VC2=/var/tmp/orchestrate-copy-sbtest2-$$; VCL=/var/tmp/orchestrate-copy-sbtestlink-$$; trap 'rm -rf "$W" "$VC" "$VC2" "$VO" "/tmp/claude-$uid/$proj" "/tmp/claude-$uid/s/$padid" "/tmp/claude-$uid/s/9${padid:1}" "/tmp/sandbox-other-$$" "/tmp/sandbox-other-$$.d"; rm -f "$VCL"' EXIT
+mkdir -p "$F/Projects/r" "$F/Projects/other" "$VC/sub" "$VC2" "$VO"; git -C "$F/Projects/r" init -q; git -C "$F/Projects/other" init -q; chmod 700 "$VC" "$VC2"
+ln -sfn "$F/plain" "$VC/out-link"; ln -sfn "$VC2" "$VCL"
+brief() {   # the canary's prompt, as the first line of its transcript next to the main session's
+  mkdir -p "$F/.claude/projects/$proj/$sid/subagents"
+  jq -cn --arg c "$1" '{type:"user",isSidechain:true,message:{role:"user",content:$c}}' > "$F/.claude/projects/$proj/$sid/subagents/agent-a1.jsonl"
+}
+brief "Copy: $VC
+Your brief is at x"
+ok "worker-canary is wrapped" "$(HOME=$F hook worker-canary "echo hi" | jq -r .hookSpecificOutput.permissionDecision)" allow
+ok "worker-canary: writes in its copy" "$(HOME=$F run worker-canary "echo w > $VC/a.py && cat $VC/a.py"; cat "$VC/a.py" 2>/dev/null)" "w
+w"
+HOME=$F run worker-canary "echo x > $F/x; echo x > $F/.bashrc" >/dev/null; ok "worker-canary: the rest of home is read-only" "$(ls "$F/x" "$F/.bashrc" 2>/dev/null)" ""
+HOME=$F run worker-canary "echo x > $F/Projects/r/a.py; echo x >> $F/Projects/r/.git/config; mkdir $F/Projects/new" >/dev/null
+ok "worker-canary: every repo, its own included, and ~/Projects are read-only" "$(ls "$F/Projects/r/a.py" "$F/Projects/new" 2>/dev/null; grep -c '^x$' "$F/Projects/r/.git/config")" "0"
+HOME=$F run worker-canary "echo x > $VC2/f; echo x > $VO/f" >/dev/null; ok "worker-canary: another canary's copy and other /var/tmp paths are read-only" "$(find "$VC2" "$VO" -mindepth 1)" ""
+HOME=$F run worker-canary "mv $VC $VC.old" >/dev/null; ok "worker-canary: its copy cannot be swapped out" "$(ls -d "$VC.old" 2>/dev/null)" ""
+HOME=$F run worker-canary "echo x >> $VC/out-link" >/dev/null; ok "worker-canary: a symlink out of its copy does not write" "$(cat "$F/plain")" ok
+for b in "Goal: no copy line" "Copy: $F/Projects/r" "Copy: /var/tmp" "Copy: $VC/sub" "Copy: $VCL" "Copy: /var/tmp/orchestrate-copy-missing-$$" "Copy: var/tmp/x" "Copy: $VC2/../${VC#/var/tmp/}"; do
+  brief "$b"; ok "worker-canary: prompt '${b//$F/HOME}' is refused" "$(HOME=$F hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" deny
+done
+brief "Your brief is at x
+Copy: $VC"; ok "worker-canary: only the prompt's first line counts" "$(HOME=$F hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" deny
+chmod 755 "$VC"; brief "Copy: $VC"; ok "worker-canary: a copy others can enter is refused" "$(HOME=$F hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" deny
+chmod 700 "$VC"
+brief "Goal: x"; ok "worker-canary: a refused prompt also refuses Write" "$(tool worker-canary Write "{\"file_path\":\"$VC/b.py\"}")" deny
+mkdir -p "$F/.claude/projects/$proj/$sid/subagents"; jq -cn --arg c "Copy: $VC" '{type:"user",message:{role:"user",content:[{type:"text",text:$c}]}}' > "$F/.claude/projects/$proj/$sid/subagents/agent-a1.jsonl"
+ok "worker-canary: a prompt given as text blocks works" "$(HOME=$F hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" allow
+rm "$F/.claude/projects/$proj/$sid/subagents/agent-a1.jsonl"
+ok "worker-canary: no transcript to read the prompt from is refused" "$(HOME=$F hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" deny
+brief "Copy: $VC"
+HOME=$F run worker-canary "git init -q $VC/sub; mkdir -p $VC/.claude && echo x > $VC/.claude/settings.json; echo rc=\$?" >/dev/null
+ok "worker-canary: anything may be planted in its copy (it never reaches the repo)" "$(ls "$VC/sub/.git/HEAD" "$VC/.claude/settings.json" 2>/dev/null | wc -l)" 2
+ok "worker-canary: ... and the next call still runs" "$(HOME=$F run worker-canary "echo next")" next
+n=$((n+1)); [ "$(HOME=$F run worker-canary "readlink /proc/self/ns/net")" != "$host_net" ] || { fails=$((fails+1)); echo "WRONG worker-canary: shares the host network"; }
+hasnt "worker-canary: credential files do not read" "$(HOME=$F run worker-canary "cat $F/.git-credentials $F/.aws/credentials" 2>&1)" tok
+ok "worker-canary: the capped form runs its command" "$(HOME=$F run worker-canary "systemd-run --user --scope --quiet --slice=orchestrate.slice -p MemoryMax=6G -p MemorySwapMax=1G -- bash -c 'cd $F/Projects/r && echo capped'")" capped
+has "worker-canary: systemd-run without -- says why" "$(HOME=$F run worker-canary "systemd-run --user true; echo rc=\$?")" "rc=2"
+ok "reviewer still has no systemd-run" "$(HOME=$F run reviewer 'systemd-run --user --scope --quiet -- true 2>/dev/null; echo $?' | tail -1 | tr -d 0)" "1"
+ok "worker-canary: Write in its copy passes" "$(tool worker-canary Write "{\"file_path\":\"$VC/b.py\"}")" none
+ok "worker-canary: Write in its own repo is denied" "$(tool worker-canary Write "{\"file_path\":\"$F/Projects/r/b.py\"}")" deny
+ok "worker-canary: Write in another canary's copy is denied" "$(tool worker-canary Write "{\"file_path\":\"$VC2/b.py\"}")" deny
+ok "worker-canary: Edit of a relative path in its copy passes" "$(tool worker-canary Edit '{"file_path":"b.py"}' "$VC")" none
+ok "worker-canary: Write in the scratchpad passes" "$(tool worker-canary Write "{\"file_path\":\"$P/brief.md\"}")" none
+ok "worker-canary: Write in .git or .claude of its copy passes (nothing runs there)" "$(tool worker-canary Write "{\"file_path\":\"$VC/.claude/x\"}")" none
+ok "worker-canary: Edit outside is denied" "$(tool worker-canary Edit "{\"file_path\":\"$F/.bashrc\"}")" deny
+ok "worker-canary: Write through a symlink out of its copy is denied" "$(tool worker-canary Write "{\"file_path\":\"$VC/out-link\"}")" deny
+ok "worker-canary: .. out of its copy is denied" "$(tool worker-canary Write "{\"file_path\":\"$VC/../x\"}")" deny
+ok "worker-canary: Write to /tmp is denied" "$(tool worker-canary Write '{"file_path":"/tmp/x"}')" deny
+ok "worker-canary: Write to other /var/tmp paths is denied" "$(tool worker-canary Write "{\"file_path\":\"$VO/f\"}")" deny
+ok "worker-canary: NotebookEdit outside is denied" "$(tool worker-canary NotebookEdit "{\"notebook_path\":\"$F/n.ipynb\"}")" deny
+ok "worker-canary: Read of a credential file is denied" "$(tool worker-canary Read "{\"file_path\":\"$F/.git-credentials\"}")" deny
+ok "worker-canary: every path key is judged, not only the first" "$(tool worker-canary NotebookEdit "{\"file_path\":\"$F/Projects/r/a\",\"notebook_path\":\"$F/n.ipynb\"}")" deny
+ok "reviewer: a write tool sent to the hook is denied" "$(tool reviewer Write "{\"file_path\":\"$P/x\"}")" deny
+has "worker-canary: an empty command after -- says why" "$(HOME=$F run worker-canary "systemd-run --user --scope -- ; echo rc=\$?")" "rc=2"
+ok "worker-canary: read-only git in the real repo still works" "$(HOME=$F run worker-canary "git -C $F/Projects/r status --short >/dev/null; echo rc=\$?")" "rc=0"
+mkdir -p "$VC/h"; cp "$H" "$VC/h/sandbox_wrap.py"
+ok "worker-canary: a hook copy the canary could rewrite refuses to run" "$(HOME=$F H=$VC/h/sandbox_wrap.py hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" deny
+mkdir -p "$F/hk"; ln -s "$VC/h/sandbox_wrap.py" "$F/hk/sandbox_wrap.py"
+ok "worker-canary: an installed hook that links into its copy refuses to run" "$(HOME=$F H=$F/hk/sandbox_wrap.py hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" deny
+rm -rf "$VC/h"
+mkdir -p "$VC/realdir"; ln -s realdir "$VC/ldir"
+ok "worker-canary: Write through a symlinked directory, even inside its copy, is denied" "$(tool worker-canary Write "{\"file_path\":\"$VC/ldir/f\"}")" deny
+ln -s "$F/Projects" "$VC/odir"
+ok "worker-canary: a .. after a symlink out of its copy is denied (normalising would hide the link)" "$(tool worker-canary Write "{\"file_path\":\"$VC/odir/../zz\"}")" deny
+ok "worker-canary: a path spelled with ./ or // is denied" "$(tool worker-canary Write "{\"file_path\":\"$VC/./b.py\"}")$(tool worker-canary Write "{\"file_path\":\"$VC//b.py\"}")" denydeny
+rm "$VC/odir"
+ok "worker-canary: its frontmatter hook denies input without an agent id" "$(echo '{"tool_name":"Write","tool_input":{"file_path":"/x"}}' | HOME=$F python3 -I "$H" --role worker-canary | jq -r .hookSpecificOutput.permissionDecision)" deny
+ok "worker-canary: ... and input that is not JSON" "$(echo 'not json' | HOME=$F python3 -I "$H" --role worker-canary | jq -r .hookSpecificOutput.permissionDecision)" deny
+ok "worker-canary: ... and another agent's input" "$(jq -n '{agent_id:"a1",agent_type:"reviewer",tool_name:"Write",tool_input:{file_path:"/x"}}' | HOME=$F python3 -I "$H" --role worker-canary | jq -r .hookSpecificOutput.permissionDecision)" deny
+bg=$(jq -n --arg s "$sid" --arg t "$F/.claude/projects/$proj/$sid.jsonl" '{session_id:$s, transcript_path:$t, tool_name:"Bash", tool_input:{command:"sleep 1", run_in_background:true}, agent_id:"a1", agent_type:"worker-canary"}' | HOME=$F python3 -I "$H" | jq -r .hookSpecificOutput.permissionDecision)
+ok "worker-canary: background Bash is denied" "$bg" deny
+ok "worker: Write still passes untouched" "$(tool worker Write "{\"file_path\":\"$F/.bashrc\"}")" none
 
 # 9. Failing closed: a subagent call the hook cannot process is denied, never passed through unwrapped.
 ok "broken input is denied" "$(echo '{"agent_id":"a1","agent_type":"reviewer","tool_input":"oops"}' | python3 -I "$H" | jq -r .hookSpecificOutput.permissionDecision)" deny
