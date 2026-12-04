@@ -73,12 +73,12 @@ package installs, and the remote half of ssh (`inspector_guard.py`, since the sa
 3. Then the other read-only roles, then the worker.
 4. Only after a few real runs: delete the guard's write inference (`drop_scratch`, the redirect and runner lists).
 
-## Open questions
+## Open questions (all settled)
 
-- Whether `updatedInput` from a subagent's frontmatter hook works end to end on this version (evidence so far is a
-  bug report that used it, not a test).
-- What else under `$XDG_RUNTIME_DIR` a worker legitimately needs (settled for the canary: nothing; see "Worker canary").
-- Whether to keep `--unshare-net` for the worker by default (it blocks `pip install` and `npm install`). Settled for the canary: kept.
+- Whether `updatedInput` from a subagent's frontmatter hook works end to end: yes. A live trial on 2026-12-03 had a
+  frontmatter `SubagentHandback` hook rewrite a canary's report, and the orchestrator received the rewritten text.
+- What else under `$XDG_RUNTIME_DIR` a worker legitimately needs: nothing so far (see "Worker canary").
+- Whether to keep `--unshare-net` for the worker: kept for the canary.
 
 ## What was built (2026-11-24)
 
@@ -111,69 +111,68 @@ package installs, and the remote half of ssh (`inspector_guard.py`, since the sa
   is a directory of ours and has no symlink in its path, so the "scratchpad is writable" in the agent prompts holds again
   and agents see the files the main session puts there. An input that fails the check is ignored, not trusted.
 
-## Worker canary (2026-12-03)
+## Worker canary (2026-12-03, copy design 2026-12-04)
 
 The worker sandbox is in trial as a separate agent, `worker-canary`, a copy of the worker that the planner uses only
 when named. `worker` itself still passes through untouched until the canary has done real orchestrate tasks.
 
-- Settled the two open questions: no network (`--unshare-net`; the worker's prompt already forbids installs), and
-  nothing under `$XDG_RUNTIME_DIR` (it stays an empty tmpfs).
-- Writable: only the repo the brief names, this session's directories, and `/var/tmp/orchestrate-copy-*` build copies
-  that are ours and not symlinks. The hook takes the repo from the `Repo:` line of the canary's prompt, read from the
-  first line of its own transcript (`<main transcript dir>/<session>/subagents/agent-<agent_id>.jsonl`), which the
-  sandbox cannot write. It must be an absolute path to a git repo strictly under `~/Projects`; otherwise every call
-  is denied with the reason. Only the prompt's first line counts, since later lines can quote untrusted text.
-  Orchestrate's worker prompt is `Repo: <R>` and then the brief path, for this.
-  The first design made all of `~/Projects` writable, and a security review showed why that fails: this machine has
-  runtime code symlinked into `~/Projects` (a live main-session PreToolUse hook, tools in `~/.local/bin`, a systemd
-  user timer), and a writable parent let the canary swap a whole repo for a copy with planted git hooks.
-- The repo is its own bind mount, so it cannot be renamed or replaced from inside (EBUSY). Hidden files and daemon
-  sockets inside it stay masked, because those binds come after the writable one (sockets are found to depth 5 under
-  `$HOME`, as for the other roles, so a deeper one stays reachable). Masks are computed when the call starts, so a
-  hidden file created during the call is not masked.
-- Read-only inside the repo: every `.git` (a directory, or the file of a worktree) and every `.claude`, at any depth
-  outside `node_modules`, `.venv`, `venv`, `target` and `__pycache__`. Code there runs later, unsandboxed:
-  `core.fsmonitor` in `.git/config` runs on a plain `git status`, and `.git/hooks` and `.claude/settings.json` hooks
-  run in the main session. A repo with no `.claude` gets an empty one, made by the hook before the call (git does not
-  show an empty directory), so that it too is bound read-only. Read-only git still works. A `.git` or `.claude`
-  that is a symlink is refused (every call denied with the path), since a bind would protect its target, not it.
-- New or swapped ones: bwrap can only bind what exists, so `git init` in a subdirectory, or renaming a directory that
-  holds a nested repo and putting a new one in its place, cannot be stopped in the call itself. The hook records each
-  `.git` and `.claude` path with its inode at the canary's first call, in `~/.local/state/orchestrate/canary/`
-  (read-only to the sandbox), and denies every later Bash, Edit and Write call while one is new or has another
-  inode. The canary then cannot remove it, so its report (a `SubagentHandback` hook in its frontmatter) is
-  delivered with a `SANDBOX ALERT` line naming the path on top, for the orchestrator to remove it. git status does
-  not show a nested `.git` inside a tracked directory, which is why the reviewer's SCOPE line cannot be the check.
-- The hook refuses to run for the canary from a directory the canary can write (a settings entry pointing at a repo
-  checkout under `~/Projects` instead of `~/.claude/hooks`), since the canary could then rewrite its own sandbox.
+- No network (`--unshare-net`; the worker's prompt already forbids installs), and nothing under `$XDG_RUNTIME_DIR`
+  (it stays an empty tmpfs).
+- Writable: only the canary's own copy of the repo and this session's directories. Every repo, the brief's own
+  included, is read-only. `scripts/copy_repo.py make <repo> <task>` makes the copy: a private (0700) directory
+  `/var/tmp/orchestrate-copy-<time>-<task>-<random>`, copied with reflinks (instant on btrfs, where `/var/tmp` and
+  `~/Projects` share a filesystem here), with every `.git` removed. The hook takes the copy from the `Copy:` first line
+  of the canary's prompt, read from its own transcript (`<main transcript dir>/<session>/subagents/agent-<agent_id>.jsonl`),
+  which the sandbox cannot write. It must sit directly in `/var/tmp`, be named `orchestrate-copy-*`, be ours, have no
+  group or other bits and be spelled as its real path; otherwise every call is denied with the reason. Only the
+  first line counts, since later lines can quote untrusted text. Another canary's copy is read-only, so tasks cannot
+  touch each other's work.
+- Back into the repo: `copy_repo.py back <copy> <repo> <Files>` copies only the brief's Files, as plain files with the
+  exec bit kept, and deletes a named File the copy no longer has. It refuses, writing nothing, when any name is not a
+  plain path inside the repo, is under `.git`, goes through a symlink in the copy or the repo, or is not a regular file.
+  It then lists every other path that differs ("not copied: ...", "unreadable: ...", "not in the copy"), by type, size
+  and mtime, for the reviewer's scope check. That list is information only: what reaches the repo is decided by the
+  Files list, not by the list's completeness. The orchestrator re-runs the Check in the repo and never runs anything
+  in the copy, then deletes it.
+- Why a copy: two earlier designs let the canary write the real repo and tried to keep code that runs later
+  (`.git/config` with `core.fsmonitor`, `.git/hooks`, `.claude/settings.json`) out of it. Making all of `~/Projects`
+  writable failed first: runtime code is symlinked into `~/Projects` on this machine (a live main-session hook, tools
+  in `~/.local/bin`, a systemd user timer), and a writable parent let the canary swap a whole repo. Making only the
+  brief's repo writable, with each `.git` and `.claude` bound read-only and an inode baseline to catch new ones, failed
+  next. Security found a way past the name scan each round: a `chmod 300` directory the walk skipped, a nested repo in
+  a directory named `target`, a bare-repo layout, and an `.mcp.json`. Detecting planted code in a writable tree does
+  not converge. With a copy, nothing the canary writes is trusted, and nothing reaches the repo except named files.
+- The copy is its own bind mount, so it cannot be renamed or replaced from inside (EBUSY). Hidden files and daemon
+  sockets inside it stay masked, because those binds come after the writable one.
+- The hook refuses to run for the canary from a directory the canary can write (an installed hook that is a symlink
+  into its copy, say), since the canary could then rewrite its own sandbox.
 - The worker types the memory cap, but `systemd-run --user` cannot reach a user bus inside the sandbox.
   `hooks/sandbox_systemd_run.sh` is bound over `systemd-run` there and runs the command after `--`; the whole sandbox
   is already in the cap's scope. Any other form exits 2 with the reason.
 - Edit, Write and NotebookEdit run in Claude Code's process, so bwrap cannot cover them: the canary's frontmatter runs
-  `sandbox_wrap.py` on them, which denies a path that goes through any symlink, lies outside the writable
-  directories or inside a hidden one, or has a `.git` or `.claude` component. Inside, it gives no decision, so the
-  normal permission flow still judges the edit. If the script fails to run, the hook command's fallback denies.
+  `sandbox_wrap.py` on them, which denies a path that goes through any symlink or lies outside its copy and its
+  session directories, or inside a hidden one. Inside, it gives no decision, so the normal permission flow still
+  judges the edit. If the script fails to run, the hook command's fallback denies, and the entry has `timeout: 20`
+  and `onFailure: block`, like the settings entry, so a hook that hangs blocks instead of failing open.
   The write itself runs later in Claude Code's own process, unsandboxed, so a link swapped in between the check and
   the write would send it anywhere (a security probe won that race 3 times in 40 with a background Bash loop). So the
-  canary may not run Bash in the background, and a path with a link in it is refused rather than resolved. What is
-  left: another canary working in the same repo at the same moment could still swap one in.
+  canary may not run Bash in the background, and a path with a link in it is refused rather than resolved. No other
+  canary can write its copy. What is left: a foreground Bash call that Claude Code runs at the same moment as the
+  Write. Claude Code runs a Bash call in parallel with others only when it judges the command read-only, so this needs
+  a command that both passes that check and makes a symlink; not tested.
 - Trade-off: like the read-only roles, the canary's Bash calls get an explicit allow and skip the auto mode
   classifier. The sandbox replaces most of that review: no network, the credential files in HIDDEN and hidden-paths
-  masked, and writes limited to its own repo, with that repo's `.git` and `.claude` read-only. `agent-bash-guard.sh`
-  still runs on the original text. What it does not replace:
-  - Inside its repo the canary can change any file, not only its brief's Files. The per-task reviewer's SCOPE line
-    (files changed outside Files, untracked ones included) is what catches that; a new path that `.gitignore` hides
-    does not show there.
-  - Every `/var/tmp/orchestrate-copy-*` build copy is writable by every canary, so one task could change another
-    task's copy, which the orchestrator later builds. Copies hold no `.git`, and the build runs in the cap like any
-    Check, but it is not isolated per task.
+  masked, and writes limited to its own copy. `agent-bash-guard.sh` still runs on the original text. What it does not
+  replace:
+  - The named Files themselves carry whatever the canary wrote into them, as with the unsandboxed worker: the reviewer
+    reads that diff in the real repo. A named File can hold build or test code (a `conftest.py` in Files runs at the
+    Check re-run in the repo).
   - Everything not masked stays readable (other repos' `.env` files unless listed in hidden-paths), and the canary
-    can copy it into its repo, which a later commit and push would publish. The SCOPE line is again the check.
-  - Planted code outside `.git` and `.claude` (a Makefile, a `conftest.py`, a package script, an `.envrc`) still runs
-    when someone builds or enters the repo later, as with the unsandboxed worker. So does code in the repo that is
-    symlinked into live use elsewhere: a worker briefed on such a repo changes live code, sandbox or not.
-  - A canary that creates thousands of `.git` or `.claude` directories slows its own later calls or overflows their
-    argument list; that only breaks its own sandbox.
+    can write it into a named File, which a later commit and push would publish. The reviewer's diff is the check.
+  - A Check that imports the project through an editable install (`pip install -e`) or another absolute path tests
+    the real repo, not the copy, so the canary can see a false result. The orchestrator's re-run in the repo after
+    `back` is the one that counts.
+- Live trials 1 to 3 ran on the two earlier designs (kept here for what they showed about the platform):
 - Live trial (headless session, toy repo `~/Projects/AI/canary-trial`): 4 Bash calls, all 4 sandboxed, 0 classifier
   refusals; the capped Check passed through the stand-in; a write to `$HOME` failed with "Read-only file system", a
   fetch failed at name resolution, `~/.ssh` was empty, and a Write tool call to `$HOME` was refused by the frontmatter
@@ -187,4 +186,8 @@ when named. `worker` itself still passes through untouched until the canary has 
   variables the environment allowlist drops (`GOPATH`, `JAVA_HOME`, `IDF_PATH` unless the Check sources its own
   export script). The canary reports such failures as BLOCKED with the error, which is what the trial is for.
 - Promotion: once a few real orchestrate tasks ran on the canary without a sandbox BLOCKED, add `worker` to `NET` and
-  `WRITERS`, move the Edit and Write hook into `worker.md`, and delete `worker-canary.md`.
+  `WRITERS`, move the Edit and Write hook into `worker.md`, make the copy-and-back steps the normal worker flow in the
+  orchestrate skill, and delete `worker-canary.md`. That also narrows today's exposure of the unsandboxed worker,
+  which changes live code as it edits when its repo is symlinked into live use (hooks, `~/.local/bin`, systemd
+  units): only the brief's Files would change, and only at `back`. They still go live then, before the reviewer reads
+  them, so the orchestrator should copy back such a repo's Files only after the reviewer has read them in the copy.

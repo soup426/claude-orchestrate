@@ -8,9 +8,9 @@ ok() { [ "$1" = 0 ] || { echo "FAIL: $2"; fails=$((fails+1)); }; }
 run() { HOME=$H bash "$repo/install.sh" --no-reload "$@" >"$H/out.txt" 2>&1; }
 
 run; ok $? "first install"
-for f in agents/worker.md skills/orchestrate/SKILL.md skills/orchestrate/build-config-copies.md hooks/agent-bash-guard.sh orchestrate/write_proposals.py orchestrate/grade orchestrate/grader.md; do
+for f in agents/worker.md skills/orchestrate/SKILL.md skills/orchestrate/build-config-copies.md hooks/agent-bash-guard.sh orchestrate/write_proposals.py orchestrate/copy_repo.py orchestrate/grade orchestrate/grader.md; do
   [ -e "$H/.claude/$f" ] ; ok $? "installed $f"; done
-[ -x "$H/.claude/hooks/agent-bash-guard.sh" ] && [ -x "$H/.claude/orchestrate/grade" ]; ok $? "hook and grade are executable"
+[ -x "$H/.claude/hooks/agent-bash-guard.sh" ] && [ -x "$H/.claude/orchestrate/grade" ] && [ -x "$H/.claude/orchestrate/copy_repo.py" ]; ok $? "hook, grade and copy_repo are executable"
 [ -e "$H/.config/systemd/user/orchestrate.slice" ]; ok $? "slice installed"
 [ ! -e "$H/.claude/settings.json" ] && [ ! -e "$H/.claude/CLAUDE.md" ]; ok $? "settings.json and CLAUDE.md untouched"
 

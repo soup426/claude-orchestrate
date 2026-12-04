@@ -36,7 +36,7 @@ Failing at BASE: <test names, or none>
 
 ## 2. Split
 
-Write each brief to `G/<task>-brief.md` with the Write tool; the Agent prompt is two lines, `Repo: <R>` and then `Your brief is at <path>: read it first.` (the worker sandbox reads the Repo line of the prompt) Interfaces that tasks share (function names, data shapes, file formats) go once in `G/contract.md`, named in every brief's Context.
+Write each brief to `G/<task>-brief.md` with the Write tool; the Agent prompt is `Your brief is at <path>: read it first.` Interfaces that tasks share (function names, data shapes, file formats) go once in `G/contract.md`, named in every brief's Context.
 
 ```
 Repo: <R>
@@ -59,6 +59,7 @@ Context: <decisions made, signatures other tasks rely on, researched facts with 
 - A gate with several hold rules (a name denylist plus a broader structural rule, say): each rule gets at least one test whose input no other rule catches, and the reviewer brief asks for a mutation run that deletes each rule in turn. Otherwise the broad rule catches every test input and a deleted narrow rule leaves the suite green.
 - A shellcheck Check on a script that sources another file uses `shellcheck -x`. Without it, SC1091 makes shellcheck exit 1 on untouched code, and a worker makes the Check pass by pointing the `# shellcheck source=` directive at /dev/null, which hides the sourced file from lint.
 - A task that cannot be written as Goal + Files + Check stays with you.
+- `worker-canary` (the sandboxed worker in trial), only when the user names it: it writes only its own copy of R. Make one per task with `python3 -I ~/.claude/orchestrate/copy_repo.py make <R> <task>` (it prints the copy's path, C) and start the Agent prompt with the line `Copy: C`, then the brief line. The brief is the same, but its Check runs from C (`cd C && ...`). After DONE, bring the Files back with `python3 -I ~/.claude/orchestrate/copy_repo.py back C <R> <the brief's Files>`. Each "not copied" line it prints is a scope finding for the reviewer, unless it is build output. Then re-run the Check in R, never in C: nothing in C is trusted. A fix round goes to the same canary through SendMessage, followed by another `back`. Delete C with `rm -rf C` after the task.
 
 ## 3. Dispatch
 
