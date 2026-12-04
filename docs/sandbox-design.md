@@ -201,6 +201,11 @@ when named. `worker` itself still passes through untouched until the canary has 
   no file appeared. Claude Code 2.1.336 hands the hook that path already normalised (`/var/tmp/escape.txt`), so a
   `link/../x` is written lexically, not through the link; the raw-path check stays as a second line. `back` brought
   `calc.py` home and listed the canary's stray `note.txt` as "not copied".
+- First orchestrator-driven run (2026-12-04, the smoke task with "use worker-canary"): the orchestrator followed the
+  skill unaided. It made one copy per task, put `Copy:` as line 1 of both briefs, ran `back` with each brief's Files,
+  read the created files in full, re-checked in the repo, and deleted both copies. Both canaries reported DONE with
+  no sandbox BLOCKED. Their one guard denial each was a test run outside the memory cap, as with the plain worker.
+  This counts as one run toward promotion.
 - Not covered yet: build tools that write caches under `~/.cache`, `~/.cargo` or `~/go` (read-only there), and
   variables the environment allowlist drops (`GOPATH`, `JAVA_HOME`, `IDF_PATH` unless the Check sources its own
   export script). The canary reports such failures as BLOCKED with the error, which is what the trial is for.
