@@ -252,6 +252,7 @@ ok "worker-canary: ... and the next call still runs" "$(HOME=$F run worker-canar
 has "worker-canary: a per-file size limit of 2 GiB" "$(HOME=$F wrapped worker-canary "true")" "prlimit --fsize=2147483648 --"
 hasnt "reviewer: no file size limit" "$(wrapped reviewer "true")" "prlimit"
 has "worker-canary: a bad size setting falls back to 2 GiB" "$(HOME=$F ORCHESTRATE_SANDBOX_FSIZE=2G wrapped worker-canary "true")" "prlimit --fsize=2147483648 --"
+has "worker-canary: a non-ASCII digit falls back to 2 GiB too" "$(HOME=$F ORCHESTRATE_SANDBOX_FSIZE=² wrapped worker-canary "true")" "prlimit --fsize=2147483648 --"
 HOME=$F ORCHESTRATE_SANDBOX_FSIZE=1048576 run worker-canary "head -c 2000000 /dev/zero > $VC/big.bin; ulimit -f unlimited" >/dev/null
 ok "worker-canary: a file stops at the limit, which it cannot raise" "$(stat -c %s "$VC/big.bin" 2>/dev/null)" 1048576
 rm -f "$VC/big.bin"
