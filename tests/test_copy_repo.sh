@@ -95,6 +95,9 @@ chmod 700 "$C/lockd"; rm -r "$C/lockd"
 echo s1 > "$C/s1.py"; echo s2 > "$C/s2.py"; chmod 000 "$C/s2.py"
 ok "back: an unreadable named file refuses the lot, before any write" "$(python3 -I "$S" back "$C" "$R" s1.py s2.py >/dev/null 2>&1; echo $?; ls "$R/s1.py" "$R/s2.py" 2>/dev/null)" 2
 rm -f "$C/s1.py" "$C/s2.py"
+echo r > "$R/ro.py"; chmod 000 "$R/ro.py"; echo R > "$C/ro.py"
+ok "back: an unreadable repo file is refused, not a crash" "$(python3 -I "$S" back "$C" "$R" ro.py >/dev/null 2>&1; echo $?)" 2
+chmod 644 "$R/ro.py"; rm -f "$R/ro.py" "$C/ro.py"
 mkdir -p "$R/nolist" "$C/nolist"; echo y > "$C/nolist/f"; chmod 444 "$C/nolist"
 out=$(python3 -I "$S" back "$C" "$R" keep.py 2>&1); rc=$?
 ok "back: a directory the canary made unenterable does not crash the list" "$rc" 0

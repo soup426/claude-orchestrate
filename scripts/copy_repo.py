@@ -85,7 +85,7 @@ def kind(p):
 
 
 def plan(copy, repo, f):
-    """What to do with one named file: ("write", src, dst, mode), ("delete", dst) or ("none",). Dies when refused.
+    """What to do with one named file: ("write", data, dst, mode, old_data), ("delete", dst) or ("none",). Dies when refused.
     f is relative to the repo, or an absolute path inside it (briefs give Files that way)."""
     if f.startswith(repo + "/"):
         f = f[len(repo) + 1:]
@@ -113,11 +113,18 @@ def plan(copy, repo, f):
     # from the copy, given wherever read is.
     base = stat.S_IMODE(dst_st.st_mode) & 0o666 if dst_st else 0o644
     mode = base | ((base & 0o444) >> 2 if sst.st_mode & 0o100 else 0)
-    with open(src, "rb", opener=lambda p, fl: os.open(p, fl | os.O_NOFOLLOW)) as fh:   # read now: all or nothing
+    # Read now, so nothing is written unless every file was readable. NONBLOCK and the fstat catch a file swapped for
+    # a FIFO or device since the lstat above.
+    with open(src, "rb", opener=lambda p, fl: os.open(p, fl | os.O_NOFOLLOW | os.O_NONBLOCK)) as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            die(f"refused '{f}': in the copy it is not a regular file")
         data = fh.read(MAX_FILE + 1)
     if len(data) > MAX_FILE:
         die(f"refused '{f}': over {MAX_FILE >> 20} MiB")
-    old = open(dst, "rb").read() if dk else None
+    old = None
+    if dk:
+        with open(dst, "rb") as fh:
+            old = fh.read()
     return ("write", data, dst, mode, old)
 
 
