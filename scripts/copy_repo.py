@@ -113,7 +113,12 @@ def plan(copy, repo, f):
     # from the copy, given wherever read is.
     base = stat.S_IMODE(dst_st.st_mode) & 0o666 if dst_st else 0o644
     mode = base | ((base & 0o444) >> 2 if sst.st_mode & 0o100 else 0)
-    return ("write", src, dst, mode)
+    with open(src, "rb", opener=lambda p, fl: os.open(p, fl | os.O_NOFOLLOW)) as fh:   # read now: all or nothing
+        data = fh.read(MAX_FILE + 1)
+    if len(data) > MAX_FILE:
+        die(f"refused '{f}': over {MAX_FILE >> 20} MiB")
+    old = open(dst, "rb").read() if dk else None
+    return ("write", data, dst, mode, old)
 
 
 def differs(copy, repo, named):
@@ -127,7 +132,11 @@ def differs(copy, repo, named):
             seen.add(rel)
             if rel in named:
                 continue
-            a, b = kind(p)[1], kind(os.path.join(repo, rel))[1]
+            try:
+                a, b = kind(p)[1], kind(os.path.join(repo, rel))[1]
+            except OSError:   # a directory the canary left listable but not enterable
+                out.append(f"unreadable: {show(rel)}")
+                continue
             if a is None:
                 continue   # gone since the listing
             if b is None or stat.S_IFMT(a.st_mode) != stat.S_IFMT(b.st_mode) or (
@@ -161,10 +170,7 @@ def back(copy, repo, files):
         die(f"refused: {e}")
     for f, s in zip(files, steps):
         if s[0] == "write":
-            _, src, dst, mode = s
-            with open(src, "rb", opener=lambda p, fl: os.open(p, fl | os.O_NOFOLLOW)) as fh:
-                data = fh.read()
-            old = open(dst, "rb").read() if os.path.exists(dst) else None
+            _, data, dst, mode, old = s
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst), prefix=".copy_repo-")
             with os.fdopen(fd, "wb") as out:

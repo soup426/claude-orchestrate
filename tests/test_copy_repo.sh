@@ -23,6 +23,9 @@ b"
 ok "make: no .git anywhere in the copy" "$(find "$C" -name .git | wc -l)" 0
 ok "make: the repo keeps its .git" "$(ls -d "$R/.git" "$R/sub/.git" | wc -l)" 2
 ok "make: a bad task name is refused" "$(python3 -I "$S" make "$R" '../x' >/dev/null 2>&1; echo $?)" 2
+R2=$W/repo2; mkdir -p "$R2/ro/sub"; git -C "$R2/ro/sub" init -q; chmod 555 "$R2/ro/sub"
+ok "make: a .git it cannot remove fails cleanly and leaves no copy" "$(python3 -I "$S" make "$R2" t2 >/dev/null 2>&1; echo $?; ls -d /var/tmp/orchestrate-copy-*-t2-* 2>/dev/null)" 2
+chmod 755 "$R2/ro/sub"
 ok "make: a missing repo is refused" "$(python3 -I "$S" make "$W/nope" t >/dev/null 2>&1; echo $?)" 2
 
 # The canary's work, plus things it should not get back into the repo.
@@ -89,6 +92,14 @@ rm -f "$C"/evil*
 mkdir "$C/lockd"; echo x > "$C/lockd/f"; chmod 000 "$C/lockd"
 ok "back: a named file in a directory the canary locked is refused, not a crash" "$(python3 -I "$S" back "$C" "$R" lockd/f >/dev/null 2>&1; echo $?)" 2
 chmod 700 "$C/lockd"; rm -r "$C/lockd"
+echo s1 > "$C/s1.py"; echo s2 > "$C/s2.py"; chmod 000 "$C/s2.py"
+ok "back: an unreadable named file refuses the lot, before any write" "$(python3 -I "$S" back "$C" "$R" s1.py s2.py >/dev/null 2>&1; echo $?; ls "$R/s1.py" "$R/s2.py" 2>/dev/null)" 2
+rm -f "$C/s1.py" "$C/s2.py"
+mkdir -p "$R/nolist" "$C/nolist"; echo y > "$C/nolist/f"; chmod 444 "$C/nolist"
+out=$(python3 -I "$S" back "$C" "$R" keep.py 2>&1); rc=$?
+ok "back: a directory the canary made unenterable does not crash the list" "$rc" 0
+has "back: ... and is listed" "$out" "unreadable: nolist"
+chmod 700 "$C/nolist"; rm -r "$C/nolist" "$R/nolist"
 truncate -s 200M "$C/big.bin"
 ok "back: a file over the size cap is refused" "$(python3 -I "$S" back "$C" "$R" big.bin >/dev/null 2>&1; echo $?; ls "$R/big.bin" 2>/dev/null)" 2
 rm "$C/big.bin"

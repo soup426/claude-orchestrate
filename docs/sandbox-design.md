@@ -135,7 +135,7 @@ when named. `worker` itself still passes through untouched until the canary has 
   every other path that differs ("not copied: ...", "unreadable: ...", "not in the copy"), by type, size and mtime,
   for the reviewer's scope check, with names escaped so a crafted file name cannot print a line of its own. That list
   is information only: what reaches the repo is decided by the Files list, not by the list's completeness. The
-  orchestrator reads the diff of the returned Files before it runs anything (they now run unsandboxed: a returned
+  orchestrator reads the diff of the returned Files, and every newly created one in full, before it runs anything (they now run unsandboxed: a returned
   `conftest.py` or Makefile runs at the Check), re-runs the Check in the repo, never runs anything in the copy, and
   deletes it with `chmod -R u+rwx` first, since the canary may have locked a directory.
 - The canary's session directory and scratchpad are writable to it and shared with the main session and the other
@@ -196,6 +196,11 @@ when named. `worker` itself still passes through untouched until the canary has 
   name resolution, and a Write tool call into the real repo was refused with the reason. `git init` in its copy worked,
   as designed. `copy_repo.py back` then brought `calc.py` home and listed the planted `src` as "not copied"; the Check
   passed again in the real repo, and nothing else there had changed.
+- Live trial 5, after the fix round (`--role`, raw-path check): a Write into its copy passed, so the real hook input
+  carries `agent_id` and `agent_type`; a Write into the real repo was refused; `<copy>/../escape.txt` was refused and
+  no file appeared. Claude Code 2.1.336 hands the hook that path already normalised (`/var/tmp/escape.txt`), so a
+  `link/../x` is written lexically, not through the link; the raw-path check stays as a second line. `back` brought
+  `calc.py` home and listed the canary's stray `note.txt` as "not copied".
 - Not covered yet: build tools that write caches under `~/.cache`, `~/.cargo` or `~/go` (read-only there), and
   variables the environment allowlist drops (`GOPATH`, `JAVA_HOME`, `IDF_PATH` unless the Check sources its own
   export script). The canary reports such failures as BLOCKED with the error, which is what the trial is for.
