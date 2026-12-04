@@ -87,7 +87,7 @@ Ask Claude Code for a job that splits into independent changes, or type `/orches
 formatter (src/format.py) and tests for both. Check the click docs for the exact flag API first.
 ```
 
-What happens: the planner resolves the repo and records a base commit, sends the `researcher` to verify the click behaviour, shows a task table and asks for one "go", runs your full test suite once at the base to see what already fails, writes a brief per task, and starts workers in parallel. Each worker's check is re-run by the planner and each task gets a reviewer; findings go back to the worker for up to two fix rounds. At the end it runs the full suite, reports what changed and what it could not verify, and runs `reflect`. It does not commit or push unless you ask.
+What happens: the planner resolves the repo and records a base commit, sends the `researcher` to verify the click behaviour, shows a task table that a reviewer agent checks before it carries on (you are asked only for risky steps such as deleting data or sending a message), runs your full test suite once at the base to see what already fails, writes a brief per task, and starts workers in parallel. Each worker's check is re-run by the planner and each task gets a reviewer. Findings go back to the worker for up to two fix rounds. At the end it runs the full suite, reports what changed and what it could not verify, and runs `reflect`. It does not commit or push unless you ask.
 
 Run state (ledger, briefs, snapshots of your pre-existing edits) lives in `~/.local/state/orchestrate/<repo path>/<timestamp>/`, so an interrupted run can be resumed.
 

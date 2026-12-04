@@ -25,9 +25,10 @@ sid=$(jq -r '.session_id // empty' "$out/result-1.json")
 [ -n "$sid" ] || { echo "no session id; see $out" >&2; exit 1; }
 t=$(ls "$HOME"/.claude/projects/*/"$sid".jsonl 2>/dev/null | head -1)
 calls() { jq -r 'select(.message.content|type=="array")|.message.content[]|select(.type=="tool_use")|[.name,(.input.skill//.input.subagent_type//"")]|@tsv' "$1"; }
-# A headless session stops where an interactive one waits for the user's go: answer it, at most twice.
+# The plan reviewer replaces the user's go, but a session can still stop for one (a second FAIL, a wait-list step):
+# answer it, at most twice. A worker in the transcript means the work started (the plan reviewer alone does not).
 for n in 2 3; do
-  calls "$t" | grep -q '^Agent	reviewer' && break
+  calls "$t" | grep -q -E '^Agent	worker' && break
   run "$n" --resume "$sid" go
 done
 echo "session: $sid   transcript: $t   output: $out"
