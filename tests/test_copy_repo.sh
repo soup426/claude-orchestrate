@@ -103,6 +103,22 @@ out=$(python3 -I "$S" back "$C" "$R" keep.py 2>&1); rc=$?
 ok "back: a directory the canary made unenterable does not crash the list" "$rc" 0
 has "back: ... and is listed" "$out" "unreadable: nolist"
 chmod 700 "$C/nolist"; rm -r "$C/nolist" "$R/nolist"
+mkfifo "$C/ff.py"   # a FIFO that the lstat-time check is made to see as a regular file: a swap after the check
+out=$(timeout 10 python3 -I -c '
+import os, stat, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import copy_repo as m
+real = m.kind
+def fake(p):
+    k, st = real(p)
+    if p.endswith("/ff.py") and k == stat.S_IFIFO:
+        return stat.S_IFREG, os.stat_result((stat.S_IFREG | 0o644,) + tuple(st)[1:])
+    return k, st
+m.kind = fake
+m.back(sys.argv[2], sys.argv[3], ["ff.py"])
+' "$S" "$C" "$R" >/dev/null 2>&1; echo $?; ls "$R/ff.py" 2>/dev/null)
+ok "back: a file swapped for a FIFO after the check is refused, not a hang" "$out" 2
+rm "$C/ff.py"
 truncate -s 200M "$C/big.bin"
 ok "back: a file over the size cap is refused" "$(python3 -I "$S" back "$C" "$R" big.bin >/dev/null 2>&1; echo $?; ls "$R/big.bin" 2>/dev/null)" 2
 rm "$C/big.bin"

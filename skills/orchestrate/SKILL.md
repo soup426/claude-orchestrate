@@ -73,7 +73,7 @@ For each worker that reports DONE:
 - Security-sensitive task (secrets, auth, network code, untrusted input, deleting or migrating data, an LLM reading untrusted text): also send `security` with Repo, BASE, the files, and whether the output leaves the machine.
 
 Outcomes:
-- Reviewer PASS: mark the task done. Minor findings go in the ledger and the final report, never a fix round. A PASS whose NOT JUDGED names a file of this task: one fresh reviewer for that part.
+- Reviewer PASS: mark the task done. Minor findings never get a fix round: after all tasks pass, fix those inside the tasks' Files yourself, re-run their Check, send one reviewer over those fixes (once, not a loop), and report the rest with why. A PASS whose NOT JUDGED names a file of this task: one fresh reviewer for that part.
 - FAIL, or a worker reporting FAILED: one fix round. SendMessage the worker the failures and the critical and important findings verbatim ("Fix these, re-run the Check, report again."), then re-review. From round 2 on, the reviewer or security agent gets its earlier findings and only the fix diff, and is asked whether they are fixed and whether the fix broke anything, not for a fresh review.
 - Still failing after 2 fix rounds (the ledger's Limits line): take the task over, fix it yourself and run the Check. Security also stops at 2 rounds: fix the rest yourself or report it open.
 - BLOCKED: re-scope the brief (add the missing file, merge tasks, fix a wrong planner test, narrow the Check) and dispatch a fresh worker with the blocked worker's diff in Context, or do it yourself. Never resend the same brief.

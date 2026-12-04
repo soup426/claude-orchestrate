@@ -1,6 +1,6 @@
 ---
 name: reflect
-description: Use at the end of an /orchestrate run, or when the user asks to reflect on the session, learn from it, or turn what went wrong into skill updates. Writes proposals as markdown files to ~/.claude/skill-proposals for the user to review; never edits skills directly.
+description: Use at the end of an /orchestrate run, at the end of any task that had a reviewer or security FAIL, a correction from the user or a takeover, inside or outside /orchestrate, or when the user asks to reflect on the session, learn from it, or turn what went wrong into skill updates. Writes proposals as markdown files to ~/.claude/skill-proposals for the user to review; never edits skills directly.
 ---
 
 # Reflect
@@ -9,7 +9,7 @@ Turn what this session learned into skill-change proposals for the user to revie
 
 ## 1. Find the evidence
 
-After an orchestrate run, read its ledger first (`ledger.md` in the newest run dir under `~/.local/state/orchestrate/<repo path with / replaced by ->/`, the ledger's State line): after compaction it is the only record of fix rounds and findings. Then look back over this session for moments that cost time:
+Outside an orchestrate run there is no ledger: the evidence is this session itself (its FAIL reports, fixes and corrections). After an orchestrate run, read its ledger first (`ledger.md` in the newest run dir under `~/.local/state/orchestrate/<repo path with / replaced by ->/`, the ledger's State line): after compaction it is the only record of fix rounds and findings. Then look back over this session for moments that cost time:
 - a worker that reported FAILED or BLOCKED, or needed fix rounds, and why
 - a reviewer finding that a better brief or skill would have prevented
 - the user correcting you or repeating an instruction

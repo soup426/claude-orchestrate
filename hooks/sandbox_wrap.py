@@ -363,7 +363,11 @@ def main():
         # A proxy URL that carries credentials (user:pass@) is dropped.
         keep = list(ENV) + [v for v in (ENV_NET if NET[role] else ()) if "@" not in os.environ.get(v, "")]
         env = "env -i " + " ".join('${%s+%s="$%s"}' % (v, v, v) for v in keep) + " "
-        new = env + cap + " ".join(shlex.quote(x) for x in b) + " -- bash -c " + shlex.quote(cmd)
+        # A writer gets a per-file size limit (soft and hard, so it cannot raise it). A scope unit has no LimitFSIZE,
+        # hence prlimit. shortcut: per file only, total disk is bounded by free space (a quota needs root).
+        fs = os.environ.get("ORCHESTRATE_SANDBOX_FSIZE", "")
+        lim = f"prlimit --fsize={fs if fs.isdigit() and int(fs) > 0 else 2 << 30} -- " if role in WRITERS else ""
+        new = env + cap + lim + " ".join(shlex.quote(x) for x in b) + " -- bash -c " + shlex.quote(cmd)
         out("allow", f"sandboxed ({role})", {**ti, "command": new})
     except SystemExit:
         raise

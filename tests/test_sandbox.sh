@@ -249,6 +249,12 @@ brief "Copy: $VC"
 HOME=$F run worker-canary "git init -q $VC/sub; mkdir -p $VC/.claude && echo x > $VC/.claude/settings.json; echo rc=\$?" >/dev/null
 ok "worker-canary: anything may be planted in its copy (it never reaches the repo)" "$(ls "$VC/sub/.git/HEAD" "$VC/.claude/settings.json" 2>/dev/null | wc -l)" 2
 ok "worker-canary: ... and the next call still runs" "$(HOME=$F run worker-canary "echo next")" next
+has "worker-canary: a per-file size limit of 2 GiB" "$(HOME=$F wrapped worker-canary "true")" "prlimit --fsize=2147483648 --"
+hasnt "reviewer: no file size limit" "$(wrapped reviewer "true")" "prlimit"
+has "worker-canary: a bad size setting falls back to 2 GiB" "$(HOME=$F ORCHESTRATE_SANDBOX_FSIZE=2G wrapped worker-canary "true")" "prlimit --fsize=2147483648 --"
+HOME=$F ORCHESTRATE_SANDBOX_FSIZE=1048576 run worker-canary "head -c 2000000 /dev/zero > $VC/big.bin; ulimit -f unlimited" >/dev/null
+ok "worker-canary: a file stops at the limit, which it cannot raise" "$(stat -c %s "$VC/big.bin" 2>/dev/null)" 1048576
+rm -f "$VC/big.bin"
 n=$((n+1)); [ "$(HOME=$F run worker-canary "readlink /proc/self/ns/net")" != "$host_net" ] || { fails=$((fails+1)); echo "WRONG worker-canary: shares the host network"; }
 hasnt "worker-canary: credential files do not read" "$(HOME=$F run worker-canary "cat $F/.git-credentials $F/.aws/credentials" 2>&1)" tok
 ok "worker-canary: the capped form runs its command" "$(HOME=$F run worker-canary "systemd-run --user --scope --quiet --slice=orchestrate.slice -p MemoryMax=6G -p MemorySwapMax=1G -- bash -c 'cd $F/Projects/r && echo capped'")" capped
