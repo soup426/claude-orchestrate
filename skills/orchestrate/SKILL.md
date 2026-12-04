@@ -36,7 +36,7 @@ Failing at BASE: <test names, or none>
 
 ## 2. Split
 
-Write each brief to `G/<task>-brief.md` with the Write tool; the Agent prompt is `Your brief is at <path>: read it first.` Interfaces that tasks share (function names, data shapes, file formats) go once in `G/contract.md`, named in every brief's Context.
+Write each brief to `G/<task>-brief.md` with the Write tool; the Agent prompt is two lines, `Repo: <R>` and then `Your brief is at <path>: read it first.` (the worker sandbox reads the Repo line of the prompt) Interfaces that tasks share (function names, data shapes, file formats) go once in `G/contract.md`, named in every brief's Context.
 
 ```
 Repo: <R>

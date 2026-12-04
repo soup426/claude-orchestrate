@@ -7,7 +7,7 @@ to run under systemd-run (the cap) and bwrap: the whole disk read-only, a privat
 ssh agent, no network unless the role needs it, and only this session's scratch directory writable. Read-only then
 holds in the kernel for whatever the command starts, so nothing here reads the command text to guess at writes.
 The main session, the worker and unknown agent types pass through untouched (exit 0, no output). worker-canary (the worker
-in trial) gets the same sandbox plus ~/Projects and the orchestrate build copies writable, and its Edit and Write are held
+in trial) gets the same sandbox plus the repo its brief names and the build copies writable, and its Edit and Write are held
 to those directories.
 The allow skips the permission classifier for these calls, so every error after the role is known is a deny.
 Design and probes: docs/sandbox-design.md. Tests: tests/test_sandbox.sh (they run the rewritten commands for real).
@@ -16,7 +16,7 @@ import json, os, re, shlex, shutil, stat, subprocess, sys, tempfile
 
 NET = {"reviewer": False, "security": False, "researcher": True, "inspector": True, "verifier": True,
        "Explore": False,   # Explore: the built-in read-only search agent, which CLAUDE.md sends read-only reviews to
-       "worker-canary": False}   # the worker in trial: also writes ~/Projects and the orchestrate build copies
+       "worker-canary": False}   # the worker in trial: also writes the repo its brief names and the build copies
 WRITERS = ("worker-canary",)
 # Credential files and dirs no sandboxed role reads; the main session and the worker keep them.
 HIDDEN = ("~/.claude/.credentials.json", "~/.git-credentials", "~/.netrc", "~/.aws", "~/.azure", "~/.config/gcloud",
@@ -137,10 +137,32 @@ def check_file_tool(tool, ti, cwd, d):
     sys.exit(0)
 
 
-def writable_dirs():
-    """What a writer role may change besides its session directories: ~/Projects, and the build copies the orchestrator
-    made under /var/tmp (orchestrate-copy-*, ours and no symlink, since /var/tmp is shared)."""
-    dirs = [os.path.realpath(os.path.expanduser("~/Projects"))]
+def brief_repo(d):
+    """The repo a writer role works in: the "Repo:" line of its prompt, read from its own transcript (the first line of
+    <main transcript dir>/<session>/subagents/agent-<id>.jsonl), which its sandbox cannot write. It must be an absolute
+    path to a git repo strictly under ~/Projects. Raises ValueError otherwise, which main() turns into a deny."""
+    aid = d.get("agent_id")
+    if not isinstance(aid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", aid):
+        raise ValueError("unexpected agent id")
+    sid, _ = session_ids(d)
+    path = os.path.join(os.path.dirname(d["transcript_path"]), sid, "subagents", f"agent-{aid}.jsonl")
+    with open(path) as f:
+        c = json.loads(f.readline()).get("message", {}).get("content")
+    if isinstance(c, list):
+        c = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and isinstance(b.get("text"), str))
+    m = re.match(r"Repo:[ \t]*(\S+)[ \t]*(?:\r?\n|$)", c if isinstance(c, str) else "")   # line 1 only: later lines may quote untrusted text
+    projects = os.path.realpath(os.path.expanduser("~/Projects"))
+    repo = os.path.realpath(m.group(1)) if m and os.path.isabs(m.group(1)) else ""
+    if not repo.startswith(projects + "/") or not os.path.isdir(repo) or not os.path.exists(os.path.join(repo, ".git")):
+        raise ValueError("this agent's prompt needs a line 'Repo: <absolute path of a git repo under ~/Projects>'; its"
+                         " sandbox can write only that repo")
+    return repo
+
+
+def writable_dirs(d):
+    """What a writer role may change besides its session directories: the repo its brief names, and the build copies
+    the orchestrator made under /var/tmp (orchestrate-copy-*, ours and no symlink, since /var/tmp is shared)."""
+    dirs = [brief_repo(d)]
     for name in sorted(os.listdir("/var/tmp")):
         p = os.path.join("/var/tmp", name)
         if name.startswith("orchestrate-copy-"):
@@ -159,13 +181,51 @@ PRUNE = ("node_modules", ".venv", "venv", "target", "__pycache__")
 
 def runs_later(top):
     """Every .git (a directory, or a file for a worktree) and .claude under top, which a writer role gets read-only.
-    shortcut: PRUNE trees are not searched (speed: 0.2s for ~/Projects without them), so a .git inside node_modules
-    stays writable to Bash; Edit and Write refuse it by path anyway. Search them too if that ever matters."""
+    A symlink by either name raises: binding over it would protect its target, or fail, not the link.
+    shortcut: PRUNE trees are not searched (speed), so a .git inside node_modules stays writable to Bash and is not in
+    the baseline; Edit and Write refuse it by path anyway. Search them too if that ever matters."""
     found = []
     for root, dirs, files in os.walk(top):
-        found += [os.path.join(root, x) for x in dirs + files if x in RUNS_LATER and os.path.exists(os.path.join(root, x))]   # a dangling link would fail bwrap
+        found += [os.path.join(root, x) for x in dirs + files if x in RUNS_LATER]
         dirs[:] = [x for x in dirs if x not in RUNS_LATER and x not in PRUNE]
+    links = [p for p in found if os.path.islink(p)]
+    if links:
+        raise ValueError(f"{links[0]} is a symlink; the sandbox cannot protect a linked .git or .claude, so remove it")
     return found
+
+
+def protected(repo):
+    """The repo's .git and .claude paths, after making an empty .claude where there is none (so it too is bound
+    read-only and no settings can be planted there)."""
+    claude = os.path.join(repo, ".claude")
+    if not os.path.lexists(claude):
+        os.makedirs(claude, mode=0o700, exist_ok=True)   # exist_ok: a sibling canary may make it at the same moment
+    return runs_later(repo)
+
+
+def check_planted(d, repo, paths):
+    """A .git or .claude made, or swapped in, after the canary's first call cannot have been bound read-only, and git
+    or Claude Code would run what it holds later, unsandboxed. The first call records each path's inode in
+    ~/.local/state/orchestrate/canary/ (read-only to the sandbox); every later call, and the report, is denied while
+    one is new or changed. Returns the new or changed paths.
+    shortcut: one small state file per canary run is never deleted; prune by age if the directory ever gets large."""
+    sid, _ = session_ids(d)
+    seen = {}
+    for p in paths:
+        st = os.lstat(p)
+        seen[p] = [st.st_dev, st.st_ino]
+    state = os.path.expanduser("~/.local/state/orchestrate/canary")
+    os.makedirs(state, mode=0o700, exist_ok=True)
+    f = os.path.join(state, f"{sid}-{d['agent_id']}.json")
+    try:
+        with open(f, opener=lambda p, fl: os.open(p, fl | os.O_NOFOLLOW)) as fh:
+            base = json.load(fh)
+    except FileNotFoundError:
+        fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump({"repo": repo, "paths": seen}, fh)
+        return []
+    return [p for p in seen if base.get("repo") != repo or base.get("paths", {}).get(p) != seen[p]]
 
 
 def check_write_tool(ti, cwd, d):
@@ -174,7 +234,7 @@ def check_write_tool(ti, cwd, d):
     fs = [ti[k] for k in ("file_path", "notebook_path") if k in ti]   # every key present, so one cannot cover another
     if not fs or not all(isinstance(f, str) and f for f in fs):
         raise ValueError("no file path")
-    ok = writable_dirs()
+    ok = writable_dirs(d)
     try:
         base = f"/tmp/claude-{os.getuid()}"
         check_base(base)
@@ -184,9 +244,12 @@ def check_write_tool(ti, cwd, d):
         pass
     hidden = hidden_paths()
     inside = lambda p, roots: any(p == r or p.startswith(r + "/") for r in roots)
-    for p in (os.path.realpath(os.path.join(cwd, os.path.expanduser(f))) for f in fs):
+    for f in fs:
+        p = os.path.normpath(os.path.join(cwd, os.path.expanduser(f)))
+        if os.path.realpath(p) != p:   # a link could be flipped between this check and the write, which runs unsandboxed
+            out("deny", f"sandbox_wrap: writing {p} is refused: the path goes through a symlink; write the real path")
         if not inside(p, ok) or inside(p, hidden) or set(p.split("/")) & set(RUNS_LATER):
-            out("deny", f"sandbox_wrap: writing {p} is refused: this agent writes only under ~/Projects, its scratchpad"
+            out("deny", f"sandbox_wrap: writing {p} is refused: this agent writes only in the repo its brief names, its scratchpad"
                 " and the orchestrate build copies, never in .git or .claude, and never a hidden credential path")
     sys.exit(0)
 
@@ -274,10 +337,31 @@ def main():
         sys.exit(0)
     try:
         ti = d["tool_input"]
-        here = os.path.dirname(os.path.realpath(__file__))   # the real file, so an installed symlink into a repo counts
-        if role in WRITERS and any(here == w or here.startswith(w + "/") for w in writable_dirs()):
-            out("deny", f"sandbox_wrap ({role}): this hook runs from {here}, which this agent can write; point"
-                " settings.json and the agent file at the installed copy in ~/.claude/hooks")
+        repo, repo_paths = "", []
+        if role in WRITERS:
+            repo = brief_repo(d)
+            repo_paths = protected(repo)
+            new = check_planted(d, repo, repo_paths)
+            if d.get("tool_name") == "SubagentHandback":
+                if not new:
+                    sys.exit(0)
+                # Delivered, not refused: every other call is denied now, so the canary cannot remove it itself.
+                alert = (f"SANDBOX ALERT: {', '.join(new[:5])} appeared or was replaced while this canary ran. Remove"
+                         " it (and check its config and hooks) before any git command or Claude session runs there.")
+                print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                      "updatedInput": {**ti, "message": alert + "\n\n" + str(ti.get("message", ""))}}}))
+                sys.exit(0)
+            if new:
+                out("deny", f"sandbox_wrap ({role}): {', '.join(new[:5])} appeared or was replaced after this agent"
+                    " started. git or Claude Code would run what it holds outside the sandbox, so every call is refused"
+                    " until it is gone. Report BLOCKED naming it; the orchestrator removes it.")
+            here = os.path.dirname(os.path.realpath(__file__))   # the real file, so an installed symlink into a repo counts
+            if any(here == w or here.startswith(w + "/") for w in writable_dirs(d)):
+                out("deny", f"sandbox_wrap ({role}): this hook runs from {here}, which this agent can write; point"
+                    " settings.json and the agent file at the installed copy in ~/.claude/hooks")
+            if d.get("tool_name") == "Bash" and ti.get("run_in_background"):
+                out("deny", f"sandbox_wrap ({role}): background Bash is refused for this agent (it could swap a symlink"
+                    " under a parallel Edit or Write); run the command in the foreground")
         if d.get("tool_name") in ("Read", "Grep", "Glob"):
             check_file_tool(d["tool_name"], ti, d.get("cwd") or os.getcwd(), d)
         if d.get("tool_name") in ("Edit", "Write", "NotebookEdit"):
@@ -314,9 +398,9 @@ def main():
             b += ["--tmpfs", run_dir]                      # user bus, systemd --user, keyring, podman socket
         b += ["--setenv", "PYTHONDONTWRITEBYTECODE", "1", "--bind", scratch, scratch] + (["--bind", pad, pad] if pad else [])
         if role in WRITERS:   # before the masks below, so hidden files and sockets inside these stay masked
-            for w in writable_dirs():
-                b += ["--bind", w, w]
-                for r in runs_later(w):
+            for w in writable_dirs(d):
+                b += ["--bind", w, w]   # its own mount: the repo cannot be renamed or replaced from inside (EBUSY)
+                for r in (repo_paths if w == repo else runs_later(w)):
                     b += ["--ro-bind", r, r]
             b += ["--ro-bind", os.path.join(HERE, "sandbox_systemd_run.sh"), os.path.realpath(shutil.which("systemd-run") or "/usr/bin/systemd-run")]
         # A read-only bind does not stop connect(), and --unshare-net does not cover path sockets: every daemon

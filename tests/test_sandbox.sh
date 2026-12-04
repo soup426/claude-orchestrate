@@ -90,7 +90,7 @@ hasnt "inspector: credential file does not read" "$(HOME=$F ORCHESTRATE_SSH_SOCK
 ok "researcher: other files stay readable" "$(HOME=$F run researcher "cat $F/plain")" ok
 # The same paths through the Read, Grep and Glob tools, which no bwrap covers.
 tool() {   # $1 role ("" = main session), $2 tool name, $3 tool_input JSON, [$4 cwd] -> permissionDecision or "none"
-  jq -n --arg r "$1" --arg t "$2" --argjson i "$3" --arg c "${4:-/tmp}" --arg s "$sid" --arg p "$HOME/.claude/projects/$proj/$sid.jsonl" --arg sp "${SP-$P}" \
+  jq -n --arg r "$1" --arg t "$2" --argjson i "$3" --arg c "${4:-/tmp}" --arg s "$sid" --arg p "$F/.claude/projects/$proj/$sid.jsonl" --arg sp "${SP-$P}" \
     '{session_id:$s, transcript_path:$p, cwd:$c, tool_name:$t, tool_input:$i} + (if $sp=="" then {} else {scratchpad_dir:$sp} end) + (if $r=="" then {} else {agent_id:"a1", agent_type:$r} end)' \
     | HOME=$F python3 -I "$H" | jq -rs '.[0].hookSpecificOutput.permissionDecision // "none"'
 }
@@ -211,14 +211,31 @@ if [ -z "${ORCHESTRATE_SANDBOX_NO_CAP:-}" ]; then
   has "cap flags" "$(wrapped reviewer "true")" "MemoryMax="
 fi
 
-# 8b. worker-canary (the worker in trial): ~/Projects and its build copies writable, the rest read-only, no network,
-# credentials hidden, and the typed memory-cap prefix runs the command directly (the whole sandbox is in the cap).
-mkdir -p "$F/Projects/r" "$VC" "$VO"; ln -sfn "$F/plain" "$F/Projects/r/out-link"
+# 8b. worker-canary (the worker in trial): only the repo its brief names (the "Repo:" line of its prompt, read from its
+# own transcript) and its build copies are writable, the rest read-only, no network, credentials hidden, and the typed
+# memory-cap prefix runs the command directly (the whole sandbox is in the cap).
+mkdir -p "$F/Projects/r" "$F/Projects/other" "$F/Projects/notgit" "$VC" "$VO"; git -C "$F/Projects/r" init -q; git -C "$F/Projects/other" init -q
+ln -sfn "$F/plain" "$F/Projects/r/out-link"
+brief() {   # the canary's prompt, as the first line of its transcript next to the main session's
+  mkdir -p "$F/.claude/projects/$proj/$sid/subagents"
+  jq -cn --arg c "$1" '{type:"user",isSidechain:true,message:{role:"user",content:$c}}' > "$F/.claude/projects/$proj/$sid/subagents/agent-a1.jsonl"
+}
+brief "Repo: $F/Projects/r
+Goal: x"
 ok "worker-canary is wrapped" "$(HOME=$F hook worker-canary "echo hi" | jq -r .hookSpecificOutput.permissionDecision)" allow
-ok "worker-canary: writes under ~/Projects" "$(HOME=$F run worker-canary "echo w > $F/Projects/r/a.py && cat $F/Projects/r/a.py"; cat "$F/Projects/r/a.py" 2>/dev/null)" "w
+ok "worker-canary: writes in its repo" "$(HOME=$F run worker-canary "echo w > $F/Projects/r/a.py && cat $F/Projects/r/a.py"; cat "$F/Projects/r/a.py" 2>/dev/null)" "w
 w"
 HOME=$F run worker-canary "echo x > $F/x; echo x > $F/.bashrc" >/dev/null; ok "worker-canary: the rest of home is read-only" "$(ls "$F/x" "$F/.bashrc" 2>/dev/null)" ""
-HOME=$F run worker-canary "echo x >> $F/Projects/r/out-link" >/dev/null; ok "worker-canary: a symlink out of ~/Projects does not write" "$(cat "$F/plain")" ok
+HOME=$F run worker-canary "echo x > $F/Projects/other/a.py; mkdir $F/Projects/new" >/dev/null; ok "worker-canary: other repos and ~/Projects itself are read-only" "$(ls "$F/Projects/other/a.py" "$F/Projects/new" 2>/dev/null)" ""
+HOME=$F run worker-canary "mv $F/Projects/r $F/Projects/r.old" >/dev/null; ok "worker-canary: its repo cannot be swapped out" "$(ls -d "$F/Projects/r.old" 2>/dev/null)" ""
+HOME=$F run worker-canary "echo x >> $F/Projects/r/out-link" >/dev/null; ok "worker-canary: a symlink out of the repo does not write" "$(cat "$F/plain")" ok
+for b in "Goal: no repo line" "Repo: $F/Projects/notgit" "Repo: $F/Projects" "Repo: $F" "Repo: Projects/r" "Repo: $F/Projects/r/../../x"; do
+  brief "$b"; ok "worker-canary: brief '${b//$F/HOME}' is refused" "$(HOME=$F hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" deny
+done
+brief "Goal: x"; ok "worker-canary: a refused brief also refuses Write" "$(tool worker-canary Write "{\"file_path\":\"$F/Projects/r/b.py\"}")" deny
+mkdir -p "$F/.claude/projects/$proj/$sid/subagents"; jq -cn --arg c "Repo: $F/Projects/r" '{type:"user",message:{role:"user",content:[{type:"text",text:$c}]}}' > "$F/.claude/projects/$proj/$sid/subagents/agent-a1.jsonl"
+ok "worker-canary: a prompt given as text blocks works" "$(HOME=$F hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" allow
+brief "Repo: $F/Projects/r"
 ok "worker-canary: writes an orchestrate build copy" "$(HOME=$F run worker-canary "echo b > $VC/f && cat $VC/f")" b
 HOME=$F run worker-canary "echo x > $VO/f" >/dev/null; ok "worker-canary: other /var/tmp paths are read-only" "$(ls "$VO")" ""
 n=$((n+1)); [ "$(HOME=$F run worker-canary "readlink /proc/self/ns/net")" != "$host_net" ] || { fails=$((fails+1)); echo "WRONG worker-canary: shares the host network"; }
@@ -226,8 +243,9 @@ hasnt "worker-canary: credential files do not read" "$(HOME=$F run worker-canary
 ok "worker-canary: the capped form runs its command" "$(HOME=$F run worker-canary "systemd-run --user --scope --quiet --slice=orchestrate.slice -p MemoryMax=6G -p MemorySwapMax=1G -- bash -c 'cd $F/Projects/r && echo capped'")" capped
 has "worker-canary: systemd-run without -- says why" "$(HOME=$F run worker-canary "systemd-run --user true; echo rc=\$?")" "rc=2"
 ok "reviewer still has no systemd-run" "$(HOME=$F run reviewer 'systemd-run --user --scope --quiet -- true 2>/dev/null; echo $?' | tail -1 | tr -d 0)" "1"
-ok "worker-canary: Write under ~/Projects passes" "$(tool worker-canary Write "{\"file_path\":\"$F/Projects/r/b.py\"}")" none
-ok "worker-canary: Edit of a relative path in ~/Projects passes" "$(tool worker-canary Edit '{"file_path":"b.py"}' "$F/Projects/r")" none
+ok "worker-canary: Write in its repo passes" "$(tool worker-canary Write "{\"file_path\":\"$F/Projects/r/b.py\"}")" none
+ok "worker-canary: Write in another repo is denied" "$(tool worker-canary Write "{\"file_path\":\"$F/Projects/other/b.py\"}")" deny
+ok "worker-canary: Edit of a relative path in its repo passes" "$(tool worker-canary Edit '{"file_path":"b.py"}' "$F/Projects/r")" none
 ok "worker-canary: Write in the scratchpad passes" "$(tool worker-canary Write "{\"file_path\":\"$P/brief.md\"}")" none
 ok "worker-canary: Write in a build copy passes" "$(tool worker-canary Write "{\"file_path\":\"$VC/g\"}")" none
 ok "worker-canary: Edit outside ~/Projects is denied" "$(tool worker-canary Edit "{\"file_path\":\"$F/.bashrc\"}")" deny
@@ -240,20 +258,52 @@ ok "worker-canary: Read of a credential file is denied" "$(tool worker-canary Re
 ok "worker-canary: every path key is judged, not only the first" "$(tool worker-canary NotebookEdit "{\"file_path\":\"$F/Projects/r/a\",\"notebook_path\":\"$F/n.ipynb\"}")" deny
 ok "reviewer: a write tool sent to the hook is denied" "$(tool reviewer Write "{\"file_path\":\"$P/x\"}")" deny
 has "worker-canary: an empty command after -- says why" "$(HOME=$F run worker-canary "systemd-run --user --scope -- ; echo rc=\$?")" "rc=2"
-# Code that runs later outside the sandbox (.git config and hooks, .claude settings) stays read-only inside ~/Projects.
-git -C "$F/Projects/r" init -q; mkdir -p "$F/Projects/r/.claude" "$F/Projects/r/deep/a/b/c/d/e/f/g/sub"; git -C "$F/Projects/r/deep/a/b/c/d/e/f/g/sub" init -q
-mkdir -p "$F/Projects/wt"; echo "gitdir: $F/Projects/r/.git" > "$F/Projects/wt/.git"
-HOME=$F run worker-canary "echo x >> $F/Projects/r/.git/config; echo x > $F/Projects/r/.git/hooks/post-checkout; echo x > $F/Projects/r/.claude/settings.json; echo x >> $F/Projects/wt/.git; echo x >> $F/Projects/r/deep/a/b/c/d/e/f/g/sub/.git/config" >/dev/null
-ok "worker-canary: .git, .claude and a .git file stay read-only, at any depth" "$(grep -c '^x$' "$F/Projects/r/.git/config" "$F/Projects/wt/.git" "$F/Projects/r/deep/a/b/c/d/e/f/g/sub/.git/config" | cut -d: -f2 | tr -d '\n'; ls "$F/Projects/r/.git/hooks/post-checkout" "$F/Projects/r/.claude/settings.json" 2>/dev/null)" "000"
+# Code that runs later outside the sandbox (.git config and hooks, .claude settings) stays read-only inside the repo.
+newagent() { rm -rf "$F/.local/state/orchestrate/canary"; }   # a fresh canary: its first call records the repo's .git and .claude
+mkdir -p "$F/Projects/r/deep/a/b/c/d/e/f/g/sub"; git -C "$F/Projects/r/deep/a/b/c/d/e/f/g/sub" init -q
+mkdir -p "$F/Projects/r/wt"; echo "gitdir: $F/Projects/r/.git" > "$F/Projects/r/wt/.git"
+newagent
+HOME=$F run worker-canary "echo x >> $F/Projects/r/.git/config; echo x > $F/Projects/r/.git/hooks/post-checkout; mkdir -p $F/Projects/r/.claude; echo x > $F/Projects/r/.claude/settings.json; echo x >> $F/Projects/r/wt/.git; echo x >> $F/Projects/r/deep/a/b/c/d/e/f/g/sub/.git/config" >/dev/null
+ok "worker-canary: .git, .claude and a .git file stay read-only, at any depth" "$(grep -c '^x$' "$F/Projects/r/.git/config" "$F/Projects/r/wt/.git" "$F/Projects/r/deep/a/b/c/d/e/f/g/sub/.git/config" | cut -d: -f2 | tr -d '\n'; ls "$F/Projects/r/.git/hooks/post-checkout" "$F/Projects/r/.claude/settings.json" 2>/dev/null)" "000"
+ok "worker-canary: a missing .claude is created empty, so it is read-only too" "$(ls -A "$F/Projects/r/.claude" | wc -l)" 0
 ok "worker-canary: read-only git still works" "$(HOME=$F run worker-canary "git -C $F/Projects/r status --short >/dev/null; echo rc=\$?")" "rc=0"
 ok "worker-canary: Write into .git is denied" "$(tool worker-canary Write "{\"file_path\":\"$F/Projects/r/.git/hooks/pre-commit\"}")" deny
 ok "worker-canary: Edit of .claude settings is denied" "$(tool worker-canary Edit "{\"file_path\":\"$F/Projects/r/.claude/settings.json\"}")" deny
-mkdir -p "$F/Projects/h"; cp "$H" "$F/Projects/h/sandbox_wrap.py"
-ok "worker-canary: a hook copy the worker could rewrite refuses to run" "$(HOME=$F H=$F/Projects/h/sandbox_wrap.py hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" deny
-mkdir -p "$F/Projects/dl" "$F/hk"; ln -s "$F/nowhere" "$F/Projects/dl/.git"
-ok "worker-canary: a dangling .git link does not break every call" "$(HOME=$F run worker-canary "echo hi")" hi
-ln -s "$F/Projects/h/sandbox_wrap.py" "$F/hk/sandbox_wrap.py"
-ok "worker-canary: an installed hook that links into ~/Projects refuses to run" "$(HOME=$F H=$F/hk/sandbox_wrap.py hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" deny
+mkdir -p "$F/Projects/r/h"; cp "$H" "$F/Projects/r/h/sandbox_wrap.py"
+ok "worker-canary: a hook copy the worker could rewrite refuses to run" "$(HOME=$F H=$F/Projects/r/h/sandbox_wrap.py hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" deny
+mkdir -p "$F/hk"; ln -s "$F/Projects/r/h/sandbox_wrap.py" "$F/hk/sandbox_wrap.py"
+ok "worker-canary: an installed hook that links into its repo refuses to run" "$(HOME=$F H=$F/hk/sandbox_wrap.py hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" deny
+rm -rf "$F/Projects/r/h"
+# A .git or .claude that appears or is swapped after the canary's first call (it cannot be bound read-only in advance)
+# denies every later call and its report, until it is gone.
+ok "worker-canary: baseline call passes" "$(HOME=$F hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" allow
+HOME=$F run worker-canary "git init -q $F/Projects/r/src" >/dev/null
+has "worker-canary: a new nested .git denies the next call" "$(HOME=$F hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecisionReason)" "r/src/.git"
+rep=$(jq -n --arg s "$sid" --arg t "$F/.claude/projects/$proj/$sid.jsonl" '{session_id:$s, transcript_path:$t, cwd:"/tmp", tool_name:"SubagentHandback", tool_input:{message:"STATUS: DONE"}, agent_id:"a1", agent_type:"worker-canary"}' | HOME=$F python3 -I "$H")
+ok "worker-canary: its report still goes through (the canary cannot rm -r what it planted)" "$(jq -r .hookSpecificOutput.permissionDecision <<<"$rep")" allow
+has "worker-canary: ... with an alert naming the path on top" "$(jq -r .hookSpecificOutput.updatedInput.message <<<"$rep" | head -1)" "SANDBOX ALERT"
+has "worker-canary: ... and the report kept below it" "$(jq -r .hookSpecificOutput.updatedInput.message <<<"$rep")" "STATUS: DONE"
+rm -rf "$F/Projects/r/src"
+ok "worker-canary: once it is gone, calls pass again" "$(HOME=$F hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" allow
+ok "worker-canary: a clean report passes untouched" "$(tool worker-canary SubagentHandback '{"message":"STATUS: DONE"}')" none
+HOME=$F run worker-canary "cd $F/Projects/r/deep/a/b/c/d/e/f/g && mv sub sub.old && mkdir sub && git init -q sub" >/dev/null
+ok "worker-canary: a nested repo swapped for a new one is denied" "$(HOME=$F hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" deny
+rm -rf "$F/Projects/r/deep/a/b/c/d/e/f/g/sub"; mv "$F/Projects/r/deep/a/b/c/d/e/f/g/sub.old" "$F/Projects/r/deep/a/b/c/d/e/f/g/sub"
+ok "worker-canary: put back, calls pass" "$(HOME=$F hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" allow
+mkdir -p "$F/Projects/r/dl"; ln -s "$F/nowhere" "$F/Projects/r/dl/.git"; newagent
+ok "worker-canary: a .git symlink is refused, not followed" "$(HOME=$F hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" deny
+rm -rf "$F/Projects/r/dl"
+mkdir -p "$F/Projects/r3"; git -C "$F/Projects/r3" init -q; ln -s sub/x "$F/Projects/r3/.claude"; brief "Repo: $F/Projects/r3"; newagent
+ok "worker-canary: a .claude symlink in its repo is refused" "$(HOME=$F hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" deny
+brief "Goal: x
+Repo: $F/Projects/r"; ok "worker-canary: only the prompt's first line counts as Repo" "$(HOME=$F hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" deny
+rm "$F/.claude/projects/$proj/$sid/subagents/agent-a1.jsonl"
+ok "worker-canary: no transcript to read the brief from is refused" "$(HOME=$F hook worker-canary "true" | jq -r .hookSpecificOutput.permissionDecision)" deny
+brief "Repo: $F/Projects/r"; newagent
+mkdir -p "$F/Projects/r/realdir"; ln -s realdir "$F/Projects/r/ldir"
+ok "worker-canary: Write through a symlinked directory, even inside the repo, is denied" "$(tool worker-canary Write "{\"file_path\":\"$F/Projects/r/ldir/f\"}")" deny
+bg=$(jq -n --arg s "$sid" --arg t "$F/.claude/projects/$proj/$sid.jsonl" '{session_id:$s, transcript_path:$t, tool_name:"Bash", tool_input:{command:"sleep 1", run_in_background:true}, agent_id:"a1", agent_type:"worker-canary"}' | HOME=$F python3 -I "$H" | jq -r .hookSpecificOutput.permissionDecision)
+ok "worker-canary: background Bash is denied" "$bg" deny
 ok "worker: Write still passes untouched" "$(tool worker Write "{\"file_path\":\"$F/.bashrc\"}")" none
 
 # 9. Failing closed: a subagent call the hook cannot process is denied, never passed through unwrapped.

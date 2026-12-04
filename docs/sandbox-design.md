@@ -77,8 +77,8 @@ package installs, and the remote half of ssh (`inspector_guard.py`, since the sa
 
 - Whether `updatedInput` from a subagent's frontmatter hook works end to end on this version (evidence so far is a
   bug report that used it, not a test).
-- What else under `$XDG_RUNTIME_DIR` a worker legitimately needs.
-- Whether to keep `--unshare-net` for the worker by default (it blocks `pip install` and `npm install`).
+- What else under `$XDG_RUNTIME_DIR` a worker legitimately needs (settled for the canary: nothing; see "Worker canary").
+- Whether to keep `--unshare-net` for the worker by default (it blocks `pip install` and `npm install`). Settled for the canary: kept.
 
 ## What was built (2026-11-24)
 
@@ -118,40 +118,71 @@ when named. `worker` itself still passes through untouched until the canary has 
 
 - Settled the two open questions: no network (`--unshare-net`; the worker's prompt already forbids installs), and
   nothing under `$XDG_RUNTIME_DIR` (it stays an empty tmpfs).
-- Writable: all of `~/Projects` (the hook input does not say which repo the worker owns), this session's directories,
-  and `/var/tmp/orchestrate-copy-*` build copies that are ours and not symlinks. Hidden files and daemon sockets inside
-  `~/Projects` stay masked, because those binds come after the writable ones (sockets are found to depth 5 under
+- Writable: only the repo the brief names, this session's directories, and `/var/tmp/orchestrate-copy-*` build copies
+  that are ours and not symlinks. The hook takes the repo from the `Repo:` line of the canary's prompt, read from the
+  first line of its own transcript (`<main transcript dir>/<session>/subagents/agent-<agent_id>.jsonl`), which the
+  sandbox cannot write. It must be an absolute path to a git repo strictly under `~/Projects`; otherwise every call
+  is denied with the reason. Only the prompt's first line counts, since later lines can quote untrusted text.
+  Orchestrate's worker prompt is `Repo: <R>` and then the brief path, for this.
+  The first design made all of `~/Projects` writable, and a security review showed why that fails: this machine has
+  runtime code symlinked into `~/Projects` (a live main-session PreToolUse hook, tools in `~/.local/bin`, a systemd
+  user timer), and a writable parent let the canary swap a whole repo for a copy with planted git hooks.
+- The repo is its own bind mount, so it cannot be renamed or replaced from inside (EBUSY). Hidden files and daemon
+  sockets inside it stay masked, because those binds come after the writable one (sockets are found to depth 5 under
   `$HOME`, as for the other roles, so a deeper one stays reachable). Masks are computed when the call starts, so a
   hidden file created during the call is not masked.
-- Read-only inside the writable directories: every `.git` (a directory, or the file of a worktree) and every `.claude`,
-  at any depth outside `node_modules`, `.venv`, `venv`, `target` and `__pycache__` (about 0.2s per call for ~165 of
-  them here). Code there runs later, unsandboxed: `core.fsmonitor` in `.git/config` runs on a plain `git status`, and
-  `.git/hooks` and `.claude/settings.json` hooks run in the main session. Read-only git still works.
+- Read-only inside the repo: every `.git` (a directory, or the file of a worktree) and every `.claude`, at any depth
+  outside `node_modules`, `.venv`, `venv`, `target` and `__pycache__`. Code there runs later, unsandboxed:
+  `core.fsmonitor` in `.git/config` runs on a plain `git status`, and `.git/hooks` and `.claude/settings.json` hooks
+  run in the main session. A repo with no `.claude` gets an empty one, made by the hook before the call (git does not
+  show an empty directory), so that it too is bound read-only. Read-only git still works. A `.git` or `.claude`
+  that is a symlink is refused (every call denied with the path), since a bind would protect its target, not it.
+- New or swapped ones: bwrap can only bind what exists, so `git init` in a subdirectory, or renaming a directory that
+  holds a nested repo and putting a new one in its place, cannot be stopped in the call itself. The hook records each
+  `.git` and `.claude` path with its inode at the canary's first call, in `~/.local/state/orchestrate/canary/`
+  (read-only to the sandbox), and denies every later Bash, Edit and Write call while one is new or has another
+  inode. The canary then cannot remove it, so its report (a `SubagentHandback` hook in its frontmatter) is
+  delivered with a `SANDBOX ALERT` line naming the path on top, for the orchestrator to remove it. git status does
+  not show a nested `.git` inside a tracked directory, which is why the reviewer's SCOPE line cannot be the check.
 - The hook refuses to run for the canary from a directory the canary can write (a settings entry pointing at a repo
   checkout under `~/Projects` instead of `~/.claude/hooks`), since the canary could then rewrite its own sandbox.
 - The worker types the memory cap, but `systemd-run --user` cannot reach a user bus inside the sandbox.
   `hooks/sandbox_systemd_run.sh` is bound over `systemd-run` there and runs the command after `--`; the whole sandbox
   is already in the cap's scope. Any other form exits 2 with the reason.
 - Edit, Write and NotebookEdit run in Claude Code's process, so bwrap cannot cover them: the canary's frontmatter runs
-  `sandbox_wrap.py` on them, which denies a path (symlinks resolved) outside the writable directories, inside a
-  hidden one, or with a `.git` or `.claude` component. Inside, it gives no decision, so the normal permission flow
-  still judges the edit. If the script fails to run, the hook command's fallback denies. Known limit: the symlink
-  check is not atomic, so a Bash call running in parallel could swap a link in after the check.
+  `sandbox_wrap.py` on them, which denies a path that goes through any symlink, lies outside the writable
+  directories or inside a hidden one, or has a `.git` or `.claude` component. Inside, it gives no decision, so the
+  normal permission flow still judges the edit. If the script fails to run, the hook command's fallback denies.
+  The write itself runs later in Claude Code's own process, unsandboxed, so a link swapped in between the check and
+  the write would send it anywhere (a security probe won that race 3 times in 40 with a background Bash loop). So the
+  canary may not run Bash in the background, and a path with a link in it is refused rather than resolved. What is
+  left: another canary working in the same repo at the same moment could still swap one in.
 - Trade-off: like the read-only roles, the canary's Bash calls get an explicit allow and skip the auto mode
   classifier. The sandbox replaces most of that review: no network, the credential files in HIDDEN and hidden-paths
-  masked, and writes limited to `~/Projects`, with `.git` and `.claude` read-only. `agent-bash-guard.sh` still runs
-  on the original text. What it does not replace:
-  - The canary can change any repo under `~/Projects`, not only its own. Committed work comes back from git history;
-    uncommitted work in another repo does not.
+  masked, and writes limited to its own repo, with that repo's `.git` and `.claude` read-only. `agent-bash-guard.sh`
+  still runs on the original text. What it does not replace:
+  - Inside its repo the canary can change any file, not only its brief's Files. The per-task reviewer's SCOPE line
+    (files changed outside Files, untracked ones included) is what catches that; a new path that `.gitignore` hides
+    does not show there.
+  - Every `/var/tmp/orchestrate-copy-*` build copy is writable by every canary, so one task could change another
+    task's copy, which the orchestrator later builds. Copies hold no `.git`, and the build runs in the cap like any
+    Check, but it is not isolated per task.
   - Everything not masked stays readable (other repos' `.env` files unless listed in hidden-paths), and the canary
-    can copy it into a file in some repo, which a later commit and push would publish. The per-task reviewer's SCOPE
-    line (files changed outside the brief's Files) catches this in the worker's own repo; other repos are not checked.
+    can copy it into its repo, which a later commit and push would publish. The SCOPE line is again the check.
   - Planted code outside `.git` and `.claude` (a Makefile, a `conftest.py`, a package script, an `.envrc`) still runs
-    when someone builds or enters that repo later, as with the unsandboxed worker.
+    when someone builds or enters the repo later, as with the unsandboxed worker. So does code in the repo that is
+    symlinked into live use elsewhere: a worker briefed on such a repo changes live code, sandbox or not.
+  - A canary that creates thousands of `.git` or `.claude` directories slows its own later calls or overflows their
+    argument list; that only breaks its own sandbox.
 - Live trial (headless session, toy repo `~/Projects/AI/canary-trial`): 4 Bash calls, all 4 sandboxed, 0 classifier
   refusals; the capped Check passed through the stand-in; a write to `$HOME` failed with "Read-only file system", a
   fetch failed at name resolution, `~/.ssh` was empty, and a Write tool call to `$HOME` was refused by the frontmatter
   hook. The frontmatter hook gets `agent_type` like the settings hook does.
+- Second live trial, on the repo-only design: 7 Bash calls, all 7 sandboxed. A write to another repo under
+  `~/Projects` and to `$HOME` failed with "Read-only file system", planting `.claude/settings.json` failed the same way
+  (the hook had made the empty `.claude`), `git config core.fsmonitor` failed ("could not lock config file"), the
+  network was unreachable, and a Write tool call into another repo was refused. Moving the repo was stopped by the
+  user's Safety Net hook before the sandbox saw it; the mount's refusal (EBUSY) is covered by tests/test_sandbox.sh.
 - Not covered yet: build tools that write caches under `~/.cache`, `~/.cargo` or `~/go` (read-only there), and
   variables the environment allowlist drops (`GOPATH`, `JAVA_HOME`, `IDF_PATH` unless the Check sources its own
   export script). The canary reports such failures as BLOCKED with the error, which is what the trial is for.
