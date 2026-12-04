@@ -29,6 +29,8 @@ The table is the original proposal; "What was built" below is what shipped (the 
 | reviewer, security, researcher | scratchpad | off (researcher keeps WebFetch, which is not Bash) |
 | inspector, verifier | scratchpad | off: ssh still works through masters the planner opened |
 
+Since then the researcher, inspector and verifier keep the network (`NET` in `hooks/sandbox_wrap.py`). The researcher's WebFetch and WebSearch are allowed by `hooks/web_allow.py`, a hook in its frontmatter, so they skip the auto mode classifier: the rewrite of a Bash call in the same response otherwise voids the classifier's verdict on them ("gave no verdict"), which lost about 6 in 10 mixed responses. This adds no new way out, because the researcher's sandboxed `curl` already reaches the same hosts with anything in its context and no classifier review. The residual risk is that a prompt-injected page can steer a fetch without that review. Only a host allowlist for both WebFetch and `curl` would close it.
+
 "Read-only" and "capped" then hold for whatever the command runs (scripts, loops, interpreters), not only for what
 its text shows. The guard keeps only what text can judge well: git commands that move the tree, the serial port,
 package installs, and the remote half of ssh (`inspector_guard.py`, since the sandbox cannot see inside a host).

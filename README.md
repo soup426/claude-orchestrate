@@ -121,7 +121,7 @@ After installing, `bash scripts/check_drift.sh` compares your `~/.claude` with t
 
 ## Uninstall
 
-Remove what `install.sh` listed: `~/.claude/agents/{researcher,inspector,worker,reviewer,security,verifier}.md`, `~/.claude/security/private-terms.txt`, `~/.claude/skills/{orchestrate,decide,reflect}/`, `~/.claude/hooks/agent-{bash-guard,report-gate}.sh`, `~/.claude/hooks/sandbox_wrap.py`, `~/.claude/hooks/main-bash-cap-gate.sh`, `~/.claude/hooks/review-stop-gate.sh`, `~/.claude/hooks/inspector_guard.py`, `~/.claude/hooks/review_owed.py`, `~/.claude/orchestrate/`, `~/.config/systemd/user/orchestrate.slice` (then `systemctl --user daemon-reload`), plus the snippets you added to `CLAUDE.md` and `settings.json`. Run state in `~/.local/state/orchestrate/` and proposals in `~/.claude/skill-proposals/` are yours to keep or delete.
+Remove what `install.sh` listed: `~/.claude/agents/{researcher,inspector,worker,reviewer,security,verifier}.md`, `~/.claude/security/private-terms.txt`, `~/.claude/skills/{orchestrate,decide,reflect}/`, `~/.claude/hooks/agent-{bash-guard,report-gate}.sh`, `~/.claude/hooks/sandbox_wrap.py`, `~/.claude/hooks/main-bash-cap-gate.sh`, `~/.claude/hooks/review-stop-gate.sh`, `~/.claude/hooks/inspector_guard.py`, `~/.claude/hooks/review_owed.py`, `~/.claude/hooks/{credential_gate,grafana_api_guard,web_allow}.py`, `~/.claude/orchestrate/`, `~/.config/systemd/user/orchestrate.slice` (then `systemctl --user daemon-reload`), plus the snippets you added to `CLAUDE.md` and `settings.json`. Run state in `~/.local/state/orchestrate/` and proposals in `~/.claude/skill-proposals/` are yours to keep or delete.
 
 ## License
 

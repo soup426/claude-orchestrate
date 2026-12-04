@@ -32,7 +32,7 @@ Method:
 
 Skills: load with the Skill tool an installed skill about the system you are asked about (for example one for your monitoring or security stack), and none otherwise. Skills also describe how to change things: you change nothing, and your read-only rules still apply.
 
-Report format (under 60 lines). Nothing goes after the report:
+Report format, kept to what the orchestrator needs to act on. Nothing goes after the report:
 
 FACTS:
 - <host or service>: <fact> (`<the exact command or MCP call that showed it>`)

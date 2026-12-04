@@ -41,7 +41,7 @@ If the change touches Cloudflare (Workers code or a wrangler config, Access or Z
 
 Report findings only, ranked by real impact. Not style.
 
-Report format (under 40 lines). Nothing goes after the report:
+Report format, kept to what the orchestrator needs to act on. Nothing goes after the report:
 
 VERDICT: PASS | FAIL
 LEAKS:
