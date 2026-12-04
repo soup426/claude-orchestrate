@@ -1,6 +1,6 @@
 ---
 name: reflect
-description: Use at the end of an /orchestrate run, at the end of any task that had a reviewer or security FAIL, a correction from the user or a takeover, inside or outside /orchestrate, or when the user asks to reflect on the session, learn from it, or turn what went wrong into skill updates. Writes proposals as markdown files to ~/.claude/skill-proposals for the user to review; never edits skills directly.
+description: Use at the end of an /orchestrate run, at the end of any task that had a reviewer or security FAIL, a correction from the user or a takeover, inside or outside /orchestrate, or when the user asks to reflect on the session, learn from it, or turn what went wrong into skill updates. Writes proposals as markdown files to ~/.claude/skill-proposals for the user to review. It never edits skills directly.
 ---
 
 # Reflect

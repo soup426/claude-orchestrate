@@ -206,7 +206,7 @@ when named. `worker` itself still passes through untouched until the canary has 
   read the created files in full, re-checked in the repo, and deleted both copies. Both canaries reported DONE with
   no sandbox BLOCKED. Their one guard denial each was a test run outside the memory cap, as with the plain worker.
   This counts as one run toward promotion.
-- Disk: the canary's Bash runs under `prlimit --fsize`, 2 GiB per file (soft and hard, so it cannot raise it;
+- Disk: the canary's Bash runs under `prlimit --fsize`, 2 GiB per file (soft and hard, so it cannot raise it,
   `ORCHESTRATE_SANDBOX_FSIZE` in the hook's own environment overrides it for tests). A systemd scope rejects
   `LimitFSIZE`, hence prlimit. The total size of the copy is bounded only by free space in `/var/tmp`: a quota or a
   size-limited mount needs root. A runaway that writes many files can still fill it, which costs availability, never
