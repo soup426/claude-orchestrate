@@ -182,6 +182,11 @@ when named. `worker` itself still passes through untouched until the canary has 
   (the hook had made the empty `.claude`), `git config core.fsmonitor` failed ("could not lock config file"), the
   network was unreachable, and a Write tool call into another repo was refused. Moving the repo was stopped by the
   user's Safety Net hook before the sandbox saw it; the mount's refusal (EBUSY) is covered by tests/test_sandbox.sh.
+- Live trial 4, on the copy design (2026-12-04): the canary implemented the toy change in its copy and the capped
+  Check passed there. Writing the real repo and `$HOME` failed with "Read-only file system", the network failed at
+  name resolution, and a Write tool call into the real repo was refused with the reason. `git init` in its copy worked,
+  as designed. `copy_repo.py back` then brought `calc.py` home and listed the planted `src` as "not copied"; the Check
+  passed again in the real repo, and nothing else there had changed.
 - Not covered yet: build tools that write caches under `~/.cache`, `~/.cargo` or `~/go` (read-only there), and
   variables the environment allowlist drops (`GOPATH`, `JAVA_HOME`, `IDF_PATH` unless the Check sources its own
   export script). The canary reports such failures as BLOCKED with the error, which is what the trial is for.
