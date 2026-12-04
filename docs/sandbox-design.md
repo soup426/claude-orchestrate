@@ -103,3 +103,10 @@ package installs, and the remote half of ssh (`inspector_guard.py`, since the sa
 - Added after the first release: the environment inside the sandbox is an allowlist (`env -i` in front of the whole command, since `bwrap --clearenv` leaves the old values in `/proc/1/environ`; kept: `PATH`,
   `HOME`, locale, `TERM`, `XDG_RUNTIME_DIR`, `VIRTUAL_ENV`, and proxy and CA variables for the roles with network).
   If a tool an agent needs depends on another variable, add it to `ENV` in `hooks/sandbox_wrap.py`.
+- Added 2026-12-03: Read, Grep and Glob now see what Bash sees under `/tmp`, `$XDG_RUNTIME_DIR` and `/dev/shm`. Both are refused to
+  the file tools too, except this session's directory (`/tmp/claude-<uid>/<project>/<session id>`, task output), the
+  scratchpad and `/tmp/claude-<uid>/bundled-skills`. Before this, a reviewer could Read other sessions' temp files and
+  session files under `$XDG_RUNTIME_DIR`. Claude Code 2.1.33x moved the scratchpad to `/tmp/claude-<uid>/s/<12 digits>/scratchpad`
+  and gives it to hooks as `scratchpad_dir`. The hook binds it writable for Bash, after checking that it has that layout,
+  is a directory of ours and has no symlink in its path, so the "scratchpad is writable" in the agent prompts holds again
+  and agents see the files the main session puts there. An input that fails the check is ignored, not trusted.

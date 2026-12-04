@@ -57,10 +57,39 @@ def hidden_paths():
     return [os.path.realpath(os.path.expanduser(p)) for p in paths]
 
 
-def check_file_tool(tool, ti, cwd):
+def session_ids(d):
+    """(session id, project dir name) from the hook input, checked, never from the command text."""
+    sid, proj = d["session_id"], os.path.basename(os.path.dirname(d["transcript_path"]))
+    if not re.fullmatch(r"[0-9a-f-]{36}", sid) or not re.fullmatch(r"[A-Za-z0-9_.-]+", proj) or proj in (".", ".."):
+        raise ValueError("unexpected session id or transcript path")
+    return sid, proj
+
+
+def check_base(base):
+    st = os.lstat(base)   # before anything below it is trusted: whoever owns the parent could swap the leaf
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+        raise ValueError(f"{base} is not a private directory of ours")   # someone else pre-created it in /tmp
+
+
+def trusted_scratchpad(d, base):
+    """scratchpad_dir from the hook input (Claude Code's <base>/s/<12 digits>/scratchpad) when it has that layout, is a
+    directory of ours and no part of it is a symlink; otherwise None, and the role keeps only the session directory."""
+    sp = d.get("scratchpad_dir")
+    if not isinstance(sp, str) or not re.fullmatch(re.escape(base) + r"/s/[0-9]{12}/scratchpad", sp):
+        return None
+    try:
+        st = os.stat(sp)
+    except OSError:
+        return None
+    return sp if os.path.realpath(sp) == sp and stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() else None
+
+
+def check_file_tool(tool, ti, cwd, d):
     """Read, Grep, Glob: deny a path in a hidden one, and for Grep and Glob a search root that holds one.
     These tools run in Claude Code's own process, outside bwrap, so what bwrap masks is refused here as well: keys in
-    ~/.ssh and ~/.gnupg, and /proc (another process's environ holds the environment the sandbox strips).
+    ~/.ssh and ~/.gnupg, /proc (another process's environ holds the environment the sandbox strips), and /tmp and
+    $XDG_RUNTIME_DIR apart from the directories the Bash sandbox also shows (this session's directory and its
+    scratchpad) and bundled-skills (Claude Code's own skill files, which loaded skills point at).
     shortcut: a symlink in the scratchpad (which these roles can write) swapped to a hidden file after this check is
     not caught; upgrade by denying paths that cross a symlink under /tmp/claude-<uid> if that race ever matters.
     Hard links cannot reach a hidden file: the scratchpad is another mount (EXDEV)."""
@@ -80,13 +109,27 @@ def check_file_tool(tool, ti, cwd):
         # A relative pattern keeps roots (path, or cwd): rg matches a slashless glob at any depth, so the whole tree under
         # path or cwd is what it can list, and without .. it cannot leave that tree.
     home = os.path.expanduser("~")
-    deny = hidden_paths() + [os.path.realpath(os.path.join(home, k)) for k in (".ssh", ".gnupg")] + ["/proc"]
+    run_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    masked = ["/tmp", os.path.realpath(run_dir), os.path.realpath("/dev/shm")]   # bwrap's --dev /dev gives Bash a private /dev/shm
+    deny = hidden_paths() + [os.path.realpath(os.path.join(home, k)) for k in (".ssh", ".gnupg")] + ["/proc"] + masked
+    shown = []
+    try:
+        base = f"/tmp/claude-{os.getuid()}"
+        check_base(base)
+        sid, proj = session_ids(d)
+        shown = [f"{base}/{proj}/{sid}", f"{base}/bundled-skills"] + [p for p in [trusted_scratchpad(d, base)] if p]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass   # nothing under /tmp is shown, so every path there is refused
     for r in roots:
         n = os.path.normpath(r)   # /proc/self/... would resolve in this hook's process, not Claude Code's
         p = "/proc" if n == "/proc" or n.startswith("/proc/") else os.path.realpath(r)
         for h in deny:
+            if h in masked and any(p == s or p.startswith(s + "/") for s in shown):
+                continue   # inside a shown directory: what it holds is the session's own
             if p == h or p.startswith(h + "/") or (tool != "Read" and h.startswith(p.rstrip("/") + "/")):
-                out("deny", f"sandbox_wrap: {tool} of {p} is refused: credential files are hidden from subagents")
+                why = ("outside this session's directories, so it is hidden as it is from your Bash" if h in masked
+                       else "credential files are hidden from subagents")
+                out("deny", f"sandbox_wrap: {tool} of {p} is refused: {why}")
     sys.exit(0)
 
 
@@ -174,20 +217,17 @@ def main():
     try:
         ti = d["tool_input"]
         if d.get("tool_name") in ("Read", "Grep", "Glob"):
-            check_file_tool(d["tool_name"], ti, d.get("cwd") or os.getcwd())
+            check_file_tool(d["tool_name"], ti, d.get("cwd") or os.getcwd(), d)
         cmd = ti["command"]
-        sid, proj = d["session_id"], os.path.basename(os.path.dirname(d["transcript_path"]))
-        if not re.fullmatch(r"[0-9a-f-]{36}", sid) or not re.fullmatch(r"[A-Za-z0-9_.-]+", proj) or proj in (".", ".."):
-            raise ValueError("unexpected session id or transcript path")
+        sid, proj = session_ids(d)
         base = f"/tmp/claude-{os.getuid()}"
         scratch = f"{base}/{proj}/{sid}"   # from the hook input, never from the command text
         os.makedirs(base, mode=0o700, exist_ok=True)
-        st = os.lstat(base)   # before anything is created below it: whoever owns the parent could swap the leaf
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
-            raise ValueError(f"{base} is not a private directory of ours")   # someone else pre-created it in /tmp
+        check_base(base)
         os.makedirs(scratch, exist_ok=True)
         if os.path.realpath(scratch) != scratch or os.stat(scratch).st_uid != os.getuid():
             raise ValueError("scratch directory is a symlink or not ours")
+        pad = trusted_scratchpad(d, base)
         ssh_ok = False
         if role == "inspector":
             ssh_ok, why = read_only_probe(cmd)
@@ -206,7 +246,7 @@ def main():
         run_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
         if os.path.isdir(run_dir):
             b += ["--tmpfs", run_dir]                      # user bus, systemd --user, keyring, podman socket
-        b += ["--setenv", "PYTHONDONTWRITEBYTECODE", "1", "--bind", scratch, scratch]
+        b += ["--setenv", "PYTHONDONTWRITEBYTECODE", "1", "--bind", scratch, scratch] + (["--bind", pad, pad] if pad else [])
         # A read-only bind does not stop connect(), and --unshare-net does not cover path sockets: every daemon
         # socket (docker, system bus, pcscd, app control sockets under $HOME) gets /dev/null bound over it.
         home, socks = os.path.expanduser("~"), socket_dir()

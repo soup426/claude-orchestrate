@@ -9,14 +9,15 @@ systemd-run --user --scope --quiet true 2>/dev/null || export ORCHESTRATE_SANDBO
 fails=0; n=0
 uid=$(id -u); proj=sandbox-test-$$; sid=11111111-2222-3333-4444-555555555555
 S=/tmp/claude-$uid/$proj/$sid; mkdir -p "$S/scratchpad"
+padid=$(printf '00000%07d' $$); P=/tmp/claude-$uid/s/$padid/scratchpad; mkdir -p "$P"   # the newer scratchpad layout, given as scratchpad_dir
 W=$(mktemp -d "$HOME/.sandbox-test-XXXXXX")           # a directory under $HOME that must stay read-only
 socks=$W/cm; mkdir -p "$socks"; : > "$socks/master-socket"
 export ORCHESTRATE_SSH_SOCKET_DIR=$socks
-trap 'rm -rf "$W" "/tmp/claude-$uid/$proj"' EXIT
+trap 'rm -rf "$W" "/tmp/claude-$uid/$proj" "/tmp/claude-$uid/s/$padid" "/tmp/claude-$uid/s/9${padid:1}" "/tmp/sandbox-other-$$" "/tmp/sandbox-other-$$.d"' EXIT
 
-hook() {   # $1 role ("" = main session), $2 command -> the hook's raw output
-  jq -n --arg r "$1" --arg c "$2" --arg s "$sid" --arg t "$HOME/.claude/projects/$proj/$sid.jsonl" \
-    '{session_id:$s, transcript_path:$t, tool_name:"Bash", tool_input:{command:$c, timeout:5000}} + (if $r=="" then {} else {agent_id:"a1", agent_type:$r} end)' | python3 -I "$H"
+hook() {   # $1 role ("" = main session), $2 command -> the hook's raw output; SP overrides scratchpad_dir ("" = none)
+  jq -n --arg r "$1" --arg c "$2" --arg s "$sid" --arg t "$HOME/.claude/projects/$proj/$sid.jsonl" --arg sp "${SP-$P}" \
+    '{session_id:$s, transcript_path:$t, tool_name:"Bash", tool_input:{command:$c, timeout:5000}} + (if $sp=="" then {} else {scratchpad_dir:$sp} end) + (if $r=="" then {} else {agent_id:"a1", agent_type:$r} end)' | python3 -I "$H"
 }
 wrapped() { hook "$1" "$2" | jq -r '.hookSpecificOutput.updatedInput.command // empty'; }
 run() { local w; w=$(wrapped "$1" "$2"); [ -n "$w" ] || { echo "NOT-WRAPPED"; return 99; }; bash -c "$w" 2>&1; }
@@ -88,8 +89,8 @@ hasnt "inspector: credential file does not read" "$(HOME=$F ORCHESTRATE_SSH_SOCK
 ok "researcher: other files stay readable" "$(HOME=$F run researcher "cat $F/plain")" ok
 # The same paths through the Read, Grep and Glob tools, which no bwrap covers.
 tool() {   # $1 role ("" = main session), $2 tool name, $3 tool_input JSON, [$4 cwd] -> permissionDecision or "none"
-  jq -n --arg r "$1" --arg t "$2" --argjson i "$3" --arg c "${4:-/tmp}" --arg s "$sid" --arg p "$HOME/.claude/projects/$proj/$sid.jsonl" \
-    '{session_id:$s, transcript_path:$p, cwd:$c, tool_name:$t, tool_input:$i} + (if $r=="" then {} else {agent_id:"a1", agent_type:$r} end)' \
+  jq -n --arg r "$1" --arg t "$2" --argjson i "$3" --arg c "${4:-/tmp}" --arg s "$sid" --arg p "$HOME/.claude/projects/$proj/$sid.jsonl" --arg sp "${SP-$P}" \
+    '{session_id:$s, transcript_path:$p, cwd:$c, tool_name:$t, tool_input:$i} + (if $sp=="" then {} else {scratchpad_dir:$sp} end) + (if $r=="" then {} else {agent_id:"a1", agent_type:$r} end)' \
     | HOME=$F python3 -I "$H" | jq -rs '.[0].hookSpecificOutput.permissionDecision // "none"'
 }
 ok "researcher: Read of a credential file is denied" "$(tool researcher Read "{\"file_path\":\"$F/.git-credentials\"}")" deny
@@ -98,7 +99,7 @@ ok "reviewer: Read of a listed path is denied" "$(tool reviewer Read "{\"file_pa
 ok "researcher: Grep over the home that holds them is denied" "$(tool researcher Grep "{\"pattern\":\"tok\",\"path\":\"$F\"}")" deny
 ok "researcher: Glob inside a hidden dir is denied" "$(tool researcher Glob "{\"pattern\":\"*\",\"path\":\"$F/.config/gh\"}")" deny
 ok "researcher: Read of an ordinary file passes" "$(tool researcher Read "{\"file_path\":\"$F/plain\"}")" none
-ok "researcher: Grep with no path (cwd /tmp) passes" "$(tool researcher Grep '{"pattern":"x"}')" none
+ok "researcher: Grep with no path is judged from cwd (/tmp is hidden)" "$(tool researcher Grep '{"pattern":"x"}')" deny
 ok "main session: Read of a credential file is untouched" "$(tool "" Read "{\"file_path\":\"$F/.git-credentials\"}")" none
 mkdir -p "$F/.gnupg"; : > "$F/.gnupg/pubring.kbx"   # the Read tool runs outside bwrap, so what bwrap masks must be refused here too
 ok "researcher: Read of an ssh key is denied" "$(tool researcher Read "{\"file_path\":\"$F/.ssh/id_test\"}")" deny
@@ -135,6 +136,32 @@ ok "researcher: a pattern with leading whitespace is refused" "$(tool researcher
 ok "researcher: braces of relative names still pass" "$(tool researcher Glob '{"pattern":"src/*.{py,sh}"}' "$F/sub")" none
 ok "researcher: a relative pattern with path elsewhere passes" "$(tool researcher Glob "{\"pattern\":\"pla*\",\"path\":\"$F/sub\"}")" none
 ok "worker: Read is untouched (it is not sandboxed)" "$(tool worker Read "{\"file_path\":\"$F/.git-credentials\"}")" none
+# /tmp and $XDG_RUNTIME_DIR, which bwrap masks for Bash: hidden from the file tools too, except this session's own
+# directory, the scratchpad_dir Claude Code gives in the hook input (checked, never trusted blindly) and bundled-skills.
+O=/tmp/sandbox-other-$$; echo tok > "$O"; mkdir -p "$O.d" "$W/run/uwsm"; echo tok > "$W/run/uwsm/env_session.conf"
+ok "reviewer: Read of another /tmp file is denied" "$(tool reviewer Read "{\"file_path\":\"$O\"}")" deny
+ok "researcher: Read under XDG_RUNTIME_DIR is denied" "$(XDG_RUNTIME_DIR=$W/run tool researcher Read "{\"file_path\":\"$W/run/uwsm/env_session.conf\"}")" deny
+ok "reviewer: Grep over /tmp/claude-uid is denied (it holds other sessions)" "$(tool reviewer Grep "{\"pattern\":\"x\",\"path\":\"/tmp/claude-$uid\"}")" deny
+ok "reviewer: Glob over /tmp is denied" "$(tool reviewer Glob '{"pattern":"*","path":"/tmp"}' "$F/sub")" deny
+ok "researcher: Grep with no path from a project dir passes" "$(tool researcher Grep '{"pattern":"x"}' "$F/sub")" none
+ok "reviewer: Read in this session's directory passes (task output)" "$(tool reviewer Read "{\"file_path\":\"$S/tasks/x.output\"}")" none
+ok "reviewer: Read in scratchpad_dir passes" "$(tool reviewer Read "{\"file_path\":\"$P/brief.md\"}")" none
+ok "researcher: Grep over scratchpad_dir passes" "$(tool researcher Grep "{\"pattern\":\"x\",\"path\":\"$P\"}")" none
+ok "researcher: Read of a bundled skill file passes" "$(tool researcher Read "{\"file_path\":\"/tmp/claude-$uid/bundled-skills/v/h/claude-api/shared/x.md\"}")" none
+ok "reviewer: .. out of the session directory is denied" "$(tool reviewer Read "{\"file_path\":\"$S/tasks/../../x\"}")" deny
+ok "reviewer: Grep over scratchpad_dir/.. is denied" "$(tool reviewer Grep "{\"pattern\":\"x\",\"path\":\"$P/..\"}")" deny
+ok "reviewer: // spelling into /tmp is denied" "$(tool reviewer Read "{\"file_path\":\"/$O\"}")" deny
+ok "reviewer: Read under /dev/shm is denied" "$(tool reviewer Read '{"file_path":"/dev/shm/x"}')" deny
+ln -sfn "$O" "$P/link"
+ok "reviewer: a scratchpad symlink out to /tmp is denied" "$(tool reviewer Read "{\"file_path\":\"$P/link\"}")" deny
+ok "reviewer: a scratchpad_dir outside the layout is not trusted" "$(SP=$O.d tool reviewer Read "{\"file_path\":\"$O.d/x\"}")" deny
+ln -sfn "/tmp/claude-$uid/s/$padid" "/tmp/claude-$uid/s/9${padid:1}"
+ok "reviewer: a scratchpad_dir reached through a symlink is not trusted" "$(SP=/tmp/claude-$uid/s/9${padid:1}/scratchpad tool reviewer Read "{\"file_path\":\"/tmp/claude-$uid/s/9${padid:1}/scratchpad/x\"}")" deny
+ok "main session: Read of /tmp is untouched" "$(tool "" Read "{\"file_path\":\"$O\"}")" none
+ok "worker: Read of /tmp is untouched" "$(tool worker Read "{\"file_path\":\"$O\"}")" none
+ok "Bash: scratchpad_dir is writable" "$(run reviewer "echo pad > $P/b.txt && cat $P/b.txt"; cat "$P/b.txt" 2>/dev/null)" "pad
+pad"
+SP=$O.d run reviewer "echo x > $O.d/w" >/dev/null; ok "Bash: an untrusted scratchpad_dir is not bound" "$(ls -A "$O.d" | wc -l)" 0
 printf 'relative/path\n' > "$F/.config/orchestrate/hidden-paths"
 ok "a hidden-paths line that is not ~/ or absolute denies" "$(HOME=$F hook reviewer "true" | jq -r .hookSpecificOutput.permissionDecision)" deny
 rm "$F/.config/orchestrate/hidden-paths"
