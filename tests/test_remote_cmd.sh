@@ -304,6 +304,12 @@ c carries "git log --format='ssh h sh' --output=f -1; sh f"
 c carries "uniq - f <<< 'ssh h sh'; sh f"
 c inline "ssh h 'journalctl -n 50' | sed 's/error/ERR/g' | sort | uniq -c"
 c inline "ssh h cat /etc/os-release | grep -i ssh"
+# review of 7b66a3b: sed brackets, stored text across $(...)
+c carries $'echo \'ssh h tee /x\' | sed \'1~2s/[/]//ge\n1~2s/[/]/x/g\''
+c carries "x=\$(echo 'ssh h tee y < f' > s.sh); bash s.sh"
+c carries "echo 'ssh h tee y < f' > s.sh; x=\$(bash s.sh)"
+c carries "echo 'ssh h tee y < f' > s.sh; echo \$(sh s.sh)"
+c carries "x='ssh h cat < f'; echo \$(eval \$x)"
 # real probe shapes that must stay prompt-free
 c inline "ssh -o BatchMode=yes -o ConnectTimeout=5 h 'journalctl -n 5' 2>&1 | tail -3"
 c inline "estate-warm h1 h2 && ssh h1 uptime; ssh h2 'df -h /'"

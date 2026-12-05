@@ -122,10 +122,14 @@ def sed_plain(rest):
             scripts.append(v)  # the first operand is the script, the rest are input files
         j += 1
     for s in scripts:
+        if "[" in s:
+            return False  # in a bracket expression the delimiter does not end the regex: `s/[/]//ge` is an e flag
         s = SED_ADDR.sub("", SED_S.sub("", s))
         if not SED_REST.fullmatch(s):
             return False
     return bool(scripts)
+
+
 _END = r"(?![^\s;&|])"
 HARMLESS_REDIR = re.compile(r"[0-9]*>&[0-9-]" + _END + r"|[0-9]*>>?\s*/dev/null" + _END + r"|&>\s*/dev/null" + _END)
 
@@ -415,13 +419,13 @@ def segment_class(seg, piped, after_ssh, depth, state):
                 extra.append(tgt["v"])
         args_or_target = tgt
         for sub in args_or_target["subs"]:
-            result = worst(result, classify(sub, depth + 1))
+            result = worst(result, classify(sub, depth + 1, state))
         k += 2
     for w in args:
         for sub in w["subs"]:
             if stdin and WORD.search(sub):
                 return "carries"  # a $(...) reads the same stdin as its command
-            result = worst(result, classify(sub, depth + 1))
+            result = worst(result, classify(sub, depth + 1, state))
     if stdin and args and args[0]["v"] in KEYWORDS | {"for"}:
         return "carries"  # stdin on `done`, `fi`, or a pipe into `if`/`for`: it feeds the whole compound
     i, prefix_remote, prefix_exp = 0, False, False
@@ -487,8 +491,11 @@ def segment_class(seg, piped, after_ssh, depth, state):
     return result
 
 
-def classify(text, depth=0):
-    if not WORD.search(text):
+def classify(text, depth=0, state=None):
+    """state is shared with the enclosing command when text is a $(...): ssh text stored outside it reaches the
+    commands inside, and text stored inside reaches the commands after it."""
+    state = {} if state is None else state
+    if not WORD.search(text) and not state.get("remote_data"):
         return "none"
     if depth > 6 or len(text) > MAX_LEN:
         return "carries"
@@ -496,7 +503,7 @@ def classify(text, depth=0):
         toks = lex(text.replace("\r", ""))
     except (Unparsed, RecursionError):
         return "carries"
-    result, seg, piped, prev_ssh, state = "none", [], False, False, {}
+    result, seg, piped, prev_ssh = "none", [], False, False
     for t in toks + [{"v": ";", "op": True}]:
         if not (t["op"] and t["v"] in SEPS):
             seg.append(t)
