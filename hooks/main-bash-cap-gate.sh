@@ -5,17 +5,22 @@
 # or missing input allows the command. Plain substring check, no shell parsing. Skipped: subagents (their own guard
 # hook covers them), foreground commands, a bare `sleep N`, `while`/`until ... do sleep` wait loops, estate-warm and ssh
 # (optionally piped to head or tail).
-# Second check, every time and foreground too: a host-changing ssh/scp/rsync makes Claude Code ask the user first
-# while review is owed.
+# Second check, every time and foreground too: a command that carries a file or script to a host makes Claude Code
+# ask the user first while review is owed.
 in=$(cat)
 [ -n "$(jq -r '.agent_id // empty' <<<"$in" 2>/dev/null)" ] && exit 0
 cmd=$(jq -r '.tool_input.command // empty' <<<"$in" 2>/dev/null)
-# Host-write check. For an ssh, scp or rsync command that inspector_guard.py does not accept as read-only, Claude Code
-# asks the user first when code was changed after the last reviewer run (review_owed.py over the transcript).
-# Read-only probes never ask. It does not look at where a script fed to the host comes from: that stays a CLAUDE.md
-# rule (host scripts live in the repo, committed), because a text check on the command missed too many spellings.
+# Host-write check. remote_cmd.py sorts the command: "none" (the word is only text, or ssh -G/-O), "inline" (a remote
+# one-liner whose whole command is in the text) or "carries" (scp, rsync, stdin or a local variable into ssh, a remote
+# redirect, tee or curl|sh, or anything it cannot prove). Only "carries" can ask (user choice 2026-12-04: inline
+# one-liners stay with auto mode's classifier and Safety Net). For a "carries" command that inspector_guard.py does
+# not accept as read-only, Claude Code asks the user first when code was changed after the last reviewer run
+# (review_owed.py over the transcript). It does not look at where a script fed to the host comes from: that stays a
+# CLAUDE.md rule (host scripts live in the repo, committed).
 dir=$(dirname "$0")
-if [[ $cmd =~ (^|[^A-Za-z0-9_.-])(ssh|scp|rsync|sftp|ssh-copy-id)([^A-Za-z0-9_-]|$) ]] && ! python3 -I "$dir/inspector_guard.py" "$cmd" >/dev/null 2>&1; then
+if [[ $cmd =~ (^|[^A-Za-z0-9_.-])(ssh|scp|rsync|sftp|ssh-copy-id)([^A-Za-z0-9_-]|$) ]] \
+  && ! [[ $(timeout 3 python3 -I "$dir/remote_cmd.py" "$cmd" 2>/dev/null) =~ ^(none|inline)$ ]] \
+  && ! python3 -I "$dir/inspector_guard.py" "$cmd" >/dev/null 2>&1; then
   why=""
   tp=$(jq -r '.transcript_path // empty' <<<"$in" 2>/dev/null)
   if [ -n "$tp" ] && [ -f "$tp" ]; then

@@ -66,10 +66,17 @@ cp "$TE" "$TR"; printf '{"type":"assistant","message":{"content":[{"type":"tool_
 hw none "read-only pipeline after a probe" "ssh -O check h && ssh h 'journalctl -n 5' | grep x"
 hw none "a local pipe before a read-only probe" "ls | head; ssh h uptime"
 hw none "read-only probe while review is owed" "ssh h uptime" "$TE"
-hw ask  "host change while review is owed" "ssh pve 'systemctl restart app'" "$TE"
+hw none "inline host change while review is owed: no ask (user choice 2026-12-04)" "ssh pve 'systemctl restart app'" "$TE"
+hw ask  "a script piped to a host while review is owed" "cat x.sh | ssh pve 'bash -s'" "$TE"
+hw ask  "a local variable as the remote command while review is owed" "ssh pve \"\$S\"" "$TE"
+hw ask  "an inline write with a remote redirect while review is owed" "ssh pve 'echo x > /etc/y'" "$TE"
+hw ask  "mixed: an inline probe and an scp while review is owed" "ssh a uptime && scp f pve:/x" "$TE"
+hw none "the word only as text while review is owed" "command grep -n -i 'ssh' notes.md; git commit -m 'scp docs'" "$TE"
+hw none "ssh -G while review is owed" "ssh -G gitea | grep hostname" "$TE"
+hw ask  "an unparseable command while review is owed" "ssh pve 'unterminated" "$TE"
 hw none "host change after the reviewer ran" "ssh pve 'systemctl restart app'" "$TR"
 TP=$W/planned.jsonl; cp "$TE" "$TP"; printf '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Agent","input":{"subagent_type":"reviewer","prompt":"Mode: plan\\n1. x"}}]}}\n' >> "$TP"
-hw ask  "host change after only a plan review: review still owed" "ssh pve 'systemctl restart app'" "$TP"
+hw ask  "host write after only a plan review: review still owed" "ssh pve bash -s < /tmp/s.sh" "$TP"
 hw none "host change, no transcript" "ssh pve 'systemctl restart app'"
 hw ask  "repo script, but edited after the review" "ssh pve bash -s < $W/hp/Projects/r/deploy/setup.sh" "$TE"
 hw none "repo script, reviewed" "ssh pve bash -s < $W/hp/Projects/r/deploy/setup.sh" "$TR"
@@ -82,16 +89,16 @@ hw ask  "ssh-copy-id while review is owed" "ssh-copy-id pve" "$TE"
 ok() { printf '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"%s"}]},"permissionDecision":{"decision":"%s","source":"%s"}}\n' "$1" "$2" "${3:-user_temporary}"; }
 TA=$W/approved.jsonl; { cat "$TE"; ok o1 reject; ok o2 accept; ok c1 accept config; } > "$TA"
 TN=$W/edited-again.jsonl; { cat "$TA"; printf '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Write","input":{"file_path":"%s"}}]}}\n' "$W/hp/Projects/r/deploy/setup.sh"; } > "$TN"
-hw ask  "once: the first host write asks" "ssh pve 'systemctl restart a'" "$TE" "" once o1
-hw ask  "once: the asked call was rejected, so the next one asks" "ssh pve 'systemctl restart b'" "$TA" "" once o2
-hw none "once: the asked call was approved, so the next one passes" "ssh pve 'systemctl restart c'" "$TA" "" once o3
-hw none "once: and so does the one after" "ssh pve 'rm /tmp/x'" "$TA" "" once o4
-hw ask  "once: a new code change asks again" "ssh pve 'systemctl restart d'" "$TN" "" once o5
-hw ask  "once: an approval in another session does not count" "ssh pve 'systemctl restart e'" "$TA" "" other o6
-hw ask  "once: no tool_use_id asks" "ssh pve 'systemctl restart f'" "$TA" "" noid ""
-hw ask  "once: and records nothing, so it asks again" "ssh pve 'systemctl restart g'" "$TA" "" noid ""
-hw ask  "once: an accept not made by the user (classifier, rule) does not count" "ssh pve 'systemctl restart h'" "$TE" "" cfg c1
-hw ask  "once: so the next one still asks" "ssh pve 'systemctl restart i'" "$TA" "" cfg c2
+hw ask  "once: the first host write asks" "ssh pve bash -s < /tmp/a.sh" "$TE" "" once o1
+hw ask  "once: the asked call was rejected, so the next one asks" "ssh pve bash -s < /tmp/b.sh" "$TA" "" once o2
+hw none "once: the asked call was approved, so the next one passes" "ssh pve bash -s < /tmp/c.sh" "$TA" "" once o3
+hw none "once: and so does the one after" "scp /tmp/x pve:/tmp/" "$TA" "" once o4
+hw ask  "once: a new code change asks again" "ssh pve bash -s < /tmp/d.sh" "$TN" "" once o5
+hw ask  "once: an approval in another session does not count" "ssh pve bash -s < /tmp/e.sh" "$TA" "" other o6
+hw ask  "once: no tool_use_id asks" "ssh pve bash -s < /tmp/f.sh" "$TA" "" noid ""
+hw ask  "once: and records nothing, so it asks again" "ssh pve bash -s < /tmp/g.sh" "$TA" "" noid ""
+hw ask  "once: an accept not made by the user (classifier, rule) does not count" "ssh pve bash -s < /tmp/h.sh" "$TE" "" cfg c1
+hw ask  "once: so the next one still asks" "ssh pve bash -s < /tmp/i.sh" "$TA" "" cfg c2
 # a background estate-warm with its output trimmed is light
 t allow "estate-warm 2>&1 | tail is light" "$(j s30 true 'estate-warm host1 2>&1 | tail -5')"
 t allow "estate-warm piped to head is light" "$(j s31 true 'estate-warm host1 host2 | head -3')"
