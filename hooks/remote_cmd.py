@@ -336,7 +336,7 @@ def segment_class(seg, piped, after_ssh, depth, state):
     """One simple command. piped: a pipe ends here. after_ssh: the command left of that pipe is ssh, so the
     stdin is host output, not local content. state["remote_data"]: an earlier segment stored text naming a remote
     command (an assignment, a for list, a file written by echo or cat), which any later unknown command may run."""
-    result, stdin, explicit, wrote, extra, args, k = "none", piped, False, False, [], [], 0
+    result, stdin, explicit, extra, args, k = "none", piped, False, [], [], 0
     while k < len(seg):
         t = seg[k]
         if not t["op"]:
@@ -360,8 +360,6 @@ def segment_class(seg, piped, after_ssh, depth, state):
                 stdin = explicit = True
             if v == "<<<":
                 extra.append(tgt["v"])
-        elif v in (">", ">>", ">|", "&>", "&>>") and tgt["v"] != "/dev/null":
-            wrote = True
         args_or_target = tgt
         for sub in args_or_target["subs"]:
             result = worst(result, classify(sub, depth + 1))
@@ -430,23 +428,27 @@ def segment_class(seg, piped, after_ssh, depth, state):
                     return "carries"
         if base == "sed" and WORD.search(text) and SED_EXEC.search(text):
             return "carries"
-        if base == "sed" and stdin and (SED_LOOSE_E.search(" ".join(w["v"] for w in rest))
+        script = " ".join(w["v"] for w in rest)
+        if base == "sed" and stdin and (SED_LOOSE_E.search(script) or SED_EXEC.search(script)
+                                        or any(re.match(r"-[A-Za-z]*f", w["v"]) for w in rest)
                                         or any(w["v"].startswith(("-f", "--file")) for w in rest)):
             return "carries"  # `... | sed e` runs each input line as a command: its script decides, not its words
-        if base == "tee" and any(not w["v"].startswith("-") for w in rest):
-            wrote = True
-        if base == "sort" and any(w["v"].startswith(("-o", "--output")) for w in rest):
-            wrote = True
-        if base == "sed" and any(w["v"].startswith(("-i", "--in-place", "-w")) for w in rest):
-            wrote = True
         if base == "git" and (WORD.search(text) or state.get("remote_data")):  # also `rebase -x 'sh s.sh'`
             j = 0
             while j < len(rest) and rest[j]["v"].startswith("-"):
-                j += 2 if rest[j]["v"] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") else 1
+                o = rest[j]["v"]
+                if o in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"):
+                    j += 2
+                elif o in ("-p", "-P", "--paginate", "--no-pager", "--bare", "--no-optional-locks") or "=" in o:
+                    j += 1
+                else:
+                    return "carries"  # `--attr-source X push`: an unknown option may take the next word as its value
             if j >= len(rest) or rest[j]["v"] not in GIT_SAFE:
                 return "carries"  # push to ssh://, submodule foreach, rebase -x, aliases: may reach a host
-        if wrote and WORD.search(text):
-            state["remote_data"] = True  # `echo 'ssh h ...' > x.sh`: a later command may run the file
+        if WORD.search(text):
+            # `echo 'ssh h ..' > x`, `sed -Ei`, `sort -ro`, `sed w`, `--output=`, `uniq - f`: too many ways for a data
+            # command to store the text in a file, so any later command that may run one asks
+            state["remote_data"] = True
         return result
     # any other command: it may run whatever its words, its stdin or earlier stored text hold
     if ANY_REMOTE.search(text) or state.get("remote_data"):
