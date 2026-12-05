@@ -276,16 +276,7 @@ def worst(*classes):
     return max(classes, key=lambda c: RANK[c], default="none")
 
 
-HOSTISH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@:-]*")  # a literal host: no space, glob, quote or leading dash
-
-
-def safe_var(w, safe):
-    """`"$h"` or `$h` where h was set in this command only to HOSTISH literals (`for h in a b`, `h=box1`)."""
-    m = re.fullmatch(r"\$\{?([A-Za-z_]\w*)\}?", w["v"])
-    return bool(m and m.group(1) in safe and not w["subs"])
-
-
-def ssh_class(rest, stdin, safe=frozenset()):
+def ssh_class(rest, stdin):
     """rest: the words after `ssh`, redirects removed. Allowlisted flags only, flag clusters read letter by letter."""
     if stdin:
         return "carries"
@@ -325,8 +316,10 @@ def ssh_class(rest, stdin, safe=frozenset()):
         return "carries"  # an option value from an expansion, brace or glob: word-split into anything
     if k < len(rest) and rest[k]["v"] == "--":
         k += 1
-    if k >= len(rest) or ((rest[k]["exp"] or rest[k].get("glob")) and not safe_var(rest[k], safe)):
-        return "carries"  # no host, or a host from an expansion (word-split into options and a command)
+    if k >= len(rest) or rest[k]["exp"] or rest[k].get("glob"):
+        # no host, or a host from an expansion. Even `for h in a b; do ssh "$h"` asks: loops, conditionals, IFS and
+        # prefix assignments make "h only ever holds a plain host" unprovable from the text (review 2026-12-04)
+        return "carries"
     remote = rest[k + 1:]
     if remote and (remote[0]["v"].startswith("-") or remote[0].get("glob")):
         return "carries"  # OpenSSH still reads options after the host (`ssh h -L ...`, `ssh h {-R,...}`)
@@ -382,15 +375,12 @@ def segment_class(seg, piped, after_ssh, depth, state):
         return "carries"  # stdin on `done`, `fi`, or a pipe into `if`/`for`: it feeds the whole compound
     i, prefix_remote, prefix_exp = 0, False, False
     while i < len(args) and ((args[i]["v"] in KEYWORDS and not args[i]["exp"]) or ASSIGN.fullmatch(args[i]["v"])):
-        name, _, val = args[i]["v"].partition("=")
-        for sub in args[i]["subs"]:
-            val = val.replace(sub, "")  # `out=$(ssh h ...)` stores host output; the $(...) was classified above
+        val = args[i]["v"].partition("=")[2]
+        for sub in args[i]["subs"]:  # `out=$(ssh h ...)` stores host output; the $(...) was classified above
+            val = val.replace("$(" + sub + ")", "").replace("`" + sub + "`", "")
         if args[i]["v"] not in KEYWORDS and ANY_REMOTE.search(val):
             state["remote_data"] = True  # `cmd='ssh h ...'`: a later command may run it
             prefix_remote = True  # `GIT_PAGER='ssh h ...' git log`: or this one, through its environment
-        if args[i]["v"] not in KEYWORDS:
-            safe = state.setdefault("safe", set())
-            (safe.add if HOSTISH.fullmatch(val) and not args[i]["exp"] else safe.discard)(name)
         if args[i]["v"] not in KEYWORDS and args[i]["exp"]:
             prefix_exp = True  # `LC_X=$(cat f) ssh h ...`: ssh may send the value (SendEnv)
         i += 1  # an assignment's $(...) was classified above
@@ -402,10 +392,6 @@ def segment_class(seg, piped, after_ssh, depth, state):
     if v == "for":
         if any(WORD.search(w["v"]) for w in args[i + 1:]):
             state["remote_data"] = True
-        if i + 2 < len(args) and args[i + 2]["v"] == "in":  # `for h in a b`: h is safe as a host if every word is
-            items, safe = args[i + 3:], state.setdefault("safe", set())
-            ok = items and all(HOSTISH.fullmatch(w["v"]) and not w["exp"] and not w.get("glob") for w in items)
-            (safe.add if ok else safe.discard)(args[i + 1]["v"])
         return result  # `for x in WORDS`: data
     if v == "timeout":
         i += 1
@@ -420,13 +406,11 @@ def segment_class(seg, piped, after_ssh, depth, state):
         return "carries"
     base = os.path.basename(args[i]["v"])
     rest = args[i + 1:]
-    if base != "ssh" and (base not in DATA or base == "printf"):
-        state.pop("safe", None)  # declare, read, printf -v, export...: any of them may reset a host variable
     text = " ".join(w["v"] for w in args[i:]) + "\n" + "\n".join(extra)
     if prefix_remote and base != "ssh":
         return "carries"
     if base == "ssh":
-        return "carries" if prefix_exp else worst(result, ssh_class(rest, stdin, state.get("safe", frozenset())))
+        return "carries" if prefix_exp else worst(result, ssh_class(rest, stdin))
     if base in ("scp", "rsync", "sftp", "ssh-copy-id"):
         return "carries"
     if base in DATA or base in ("sed", "git"):
@@ -438,7 +422,8 @@ def segment_class(seg, piped, after_ssh, depth, state):
         for j, w in enumerate(rest):  # an option that runs a program: `rg --pre 'ssh h'`, `git grep -O'ssh ...'`
             v = w["v"]
             short = base == "git" and v[:2] in ("-c", "-O")
-            opt = next((o for o in EXEC_OPTS if v == o or v.startswith(o + "=")), None)
+            name = v.split("=", 1)[0]  # git and GNU tools take unique abbreviations: `--open=` is --open-files-in-pager
+            opt = name.startswith("--") and len(name) >= 4 and any(o.startswith(name) for o in EXEC_OPTS)
             if short or opt:
                 val = v + " " + (rest[j + 1]["v"] if j + 1 < len(rest) else "")
                 if ANY_REMOTE.search(val) or state.get("remote_data"):
@@ -454,7 +439,7 @@ def segment_class(seg, piped, after_ssh, depth, state):
             wrote = True
         if base == "sed" and any(w["v"].startswith(("-i", "--in-place", "-w")) for w in rest):
             wrote = True
-        if base == "git" and WORD.search(text):
+        if base == "git" and (WORD.search(text) or state.get("remote_data")):  # also `rebase -x 'sh s.sh'`
             j = 0
             while j < len(rest) and rest[j]["v"].startswith("-"):
                 j += 2 if rest[j]["v"] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") else 1
