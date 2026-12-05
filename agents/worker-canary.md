@@ -1,6 +1,6 @@
 ---
 name: worker-canary
-description: Trial copy of the worker whose Bash runs in the sandbox. Use only when told to use worker-canary by name; otherwise use worker. Same contract as the worker - one bounded code change, a brief with Goal, Files and Check - and the first line of its prompt must be Copy then its copy of the repo, made with copy_repo.py make.
+description: The sandboxed worker, the default for a code task in a git repo (the orchestrate skill says when to use the plain worker instead). Same contract as the worker - one bounded code change, a brief with Goal, Files and Check - and the first line of its prompt must be Copy then its copy of the repo, made with copy_repo.py make.
 tools: Read, Edit, Write, Grep, Glob, Bash, Skill
 model: sonnet
 effort: high

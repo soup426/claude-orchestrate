@@ -214,7 +214,7 @@ when named. `worker` itself still passes through untouched until the canary has 
 - Not covered yet: build tools that write caches under `~/.cache`, `~/.cargo` or `~/go` (read-only there), and
   variables the environment allowlist drops (`GOPATH`, `JAVA_HOME`, `IDF_PATH` unless the Check sources its own
   export script). The canary reports such failures as BLOCKED with the error, which is what the trial is for.
-- Promotion: once a few real orchestrate tasks ran on the canary without a sandbox BLOCKED, add `worker` to `NET` and
+- Promotion (the canary is the default worker since 2026-12-04, and the orchestrate skill logs each canary task in `~/.local/state/orchestrate/canary-runs.log`): once the last 3 runs in that log hold no BLOCKED-sandbox, add `worker` to `NET` and
   `WRITERS`, move the Edit and Write hook into `worker.md`, make the copy-and-back steps the normal worker flow in the
   orchestrate skill, and delete `worker-canary.md`. That also narrows today's exposure of the unsandboxed worker,
   which changes live code as it edits when its repo is symlinked into live use (hooks, `~/.local/bin`, systemd
