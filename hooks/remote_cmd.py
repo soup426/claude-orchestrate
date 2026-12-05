@@ -11,10 +11,14 @@ one of these shapes, and nothing else in the command can feed or run a remote co
   - `[timeout ...] ssh [allowlisted flags] host 'remote command'`, with no local stdin (no pipe into it, no <, no
     here-document or here-string) and no local expansion in the remote command, whose remote command does not
     redirect into a file, tee, base64, curl, wget, dd, or pipe into a shell or interpreter
-  - a data command (grep, cat, head, jq, git without a `!` alias, sed without its e command, ...)
+  - a data command (grep, cat, head, jq, ...). sed, git, sort, rg, ugrep and less can run a program or write a
+    file through their options or script, so when their own words name ssh, or ssh text was stored earlier in the
+    command, they pass only in a plain form (a sed script of print, delete and s commands with plain flags; git
+    commit, log, show, diff, status or add with allowlisted options; rg, ugrep and sort without a program option);
+    a sed fed by stdin always needs a plain script
   - an assignment, a `for NAME in WORDS` header, a keyword (if, then, do, done, ...), or any other command whose
     own words never mention ssh, scp, rsync or sftp, which reads no local stdin, and which comes after no
-    assignment, for list or written file holding a remote command (it might run that)
+    assignment, for list or data command whose text names ssh (it might run that text from a variable or file)
 Groups, subshells, functions, case, while and until, process substitution, `<&`, a variable as the command word,
 a parse error and a command over MAX_LEN characters are all "carries". A $(...) or backtick is classified on its
 own, and is "carries" when its segment has stdin. main-bash-cap-gate.sh asks before a "carries" command while
@@ -64,15 +68,64 @@ REMOTE_CARRY = re.compile(
     r"|(?:^|[;&|(`\"'{]|--|\b(?:then|do|else)\b)\s*+" + _WRAP + _PATH + r"(?:tee|sponge|base64|xxd|curl|wget|dd)\b"
     r"|\|&?[\s({]*+" + _WRAP + _PATH
     + r"(?:(?:ba|z|da|k|c|tc|fi)?sh|busybox|python[0-9.]*|perl|ruby|node|nodejs|deno|php|lua)\b")
-# GNU sed runs a command with its e command (`1e cmd`) or the e flag of s (`s/a/b/ge`): catch both, loosely
-SED_EXEC = re.compile(r"[/|#,:@!_][gpIiMm0-9w]*e[gpIiMm0-9w]*(?![A-Za-z])|(?:^|[;{}\n0-9$/\s])\s*e(?:\s|$|;)")
-SED_LOOSE_E = re.compile(r"(?<![A-Za-z])e(?![A-Za-z])")  # for a sed fed by stdin: any lone e may be its e command
-# options that make a data command run a program (rg --pre, sort --compress-program, ugrep --filter, git -c)
-# git subcommands that only read or record locally: an ssh word in their arguments is text (a message, a pattern)
-GIT_SAFE = {"commit", "log", "grep", "show", "status", "diff", "add", "tag", "branch", "checkout", "switch", "stash",
-            "blame", "shortlog", "restore", "rm", "mv", "reset", "describe", "rev-parse", "ls-files"}
-EXEC_OPTS = {"--pre", "--compress-program", "--filter", "--config", "--exec", "--upload-pack", "--receive-pack",
-             "--open-files-in-pager", "--ext-diff", "--textconv"}
+COMPLEX = {"sed", "git", "sort", "rg", "ugrep", "less"}
+# long options of rg, ugrep and sort that run a program, matched by any abbreviation (--pre, --pr, ...)
+RUN_OPTS = ("--pre", "--pre-glob", "--compress-program", "--filter", "--hostname-bin", "--pager", "--files0-from")
+# git with ssh text in its words: only these subcommands, with no global options and only these options
+GIT_PLAIN_SUBS = {"commit", "log", "show", "diff", "status", "add"}
+GIT_PLAIN_OPT = re.compile(r"-(?:[qamvsnp]|am|[0-9]+|-(?:quiet|amend|no-edit|oneline|stat|name-only|name-status|all"
+                           r"|graph|decorate|grep|author|since|until|(?:grep|author|since|until|format|pretty)=.*))",
+                           re.S)
+# a sed script fed by stdin: s commands with plain flags, addresses, and commands that only print or delete
+SED_S = re.compile(r"s(?P<d>[^\\\n\sA-Za-z0-9])(?:\\.|(?!(?P=d)).)*(?P=d)(?:\\.|(?!(?P=d)).)*(?P=d)[gpIiMm0-9]*", re.S)
+SED_ADDR = re.compile(r"/(?:\\.|[^/\\])*/[IM]*", re.S)
+SED_REST = re.compile(r"[0-9,$!;{}\spdqnNgGhHxl=~+-]*")
+
+
+def tool_plain(base, rest):
+    """A COMPLEX tool used only in ways that cannot run a program: then ssh text in its words is just text."""
+    if base == "sed":
+        return sed_plain(rest)
+    if base == "git":
+        return git_plain(rest)
+    if base == "less":
+        return False
+    for w in rest:  # rg, ugrep, sort: short flags and long options other than RUN_OPTS
+        name = w["v"].split("=", 1)[0]
+        if name.startswith("--") and len(name) > 2 and any(o.startswith(name) for o in RUN_OPTS):
+            return False
+    return True
+
+
+def git_plain(rest):
+    if not rest or rest[0]["v"] not in GIT_PLAIN_SUBS:
+        return False
+    return all(GIT_PLAIN_OPT.fullmatch(w["v"]) for w in rest[1:] if w["v"].startswith("-"))
+
+
+def sed_plain(rest):
+    """Options -n -E -r -u -z -s and -e, and scripts whose every command only prints, deletes or substitutes."""
+    scripts, j = [], 0
+    while j < len(rest):
+        v = rest[j]["v"]
+        if v in ("-e", "--expression"):
+            if j + 1 >= len(rest):
+                return False
+            scripts.append(rest[j + 1]["v"])
+            j += 2
+            continue
+        if v.startswith("-"):
+            if not re.fullmatch(r"-[nEruzsi]+|--(?:quiet|silent|regexp-extended|unbuffered|null-data|separate"
+                                r"|in-place)", v):
+                return False  # -f, -w, --file, --expression=...: read a script from a file, or hide the script
+        elif not scripts:
+            scripts.append(v)  # the first operand is the script, the rest are input files
+        j += 1
+    for s in scripts:
+        s = SED_ADDR.sub("", SED_S.sub("", s))
+        if not SED_REST.fullmatch(s):
+            return False
+    return bool(scripts)
 _END = r"(?![^\s;&|])"
 HARMLESS_REDIR = re.compile(r"[0-9]*>&[0-9-]" + _END + r"|[0-9]*>>?\s*/dev/null" + _END + r"|&>\s*/dev/null" + _END)
 
@@ -411,40 +464,14 @@ def segment_class(seg, piped, after_ssh, depth, state):
         return "carries" if prefix_exp else worst(result, ssh_class(rest, stdin))
     if base in ("scp", "rsync", "sftp", "ssh-copy-id"):
         return "carries"
-    if base in DATA or base in ("sed", "git"):
-        if base in ("git", "sed", "sort", "rg", "ugrep", "less") and state.get("remote_data") \
-                and any(w["exp"] for w in rest):
-            return "carries"  # `x='push ssh://h/r'; git $x`: the stored text becomes its arguments
-        if base in ("sed", "sort", "rg", "ugrep") and state.get("remote_data"):
-            return "carries"  # `echo 'ssh h ..' > x; sed e x`, `rg --pre ./x`: it may run the stored text
-        for j, w in enumerate(rest):  # an option that runs a program: `rg --pre 'ssh h'`, `git grep -O'ssh ...'`
-            v = w["v"]
-            short = base == "git" and v[:2] in ("-c", "-O")
-            name = v.split("=", 1)[0]  # git and GNU tools take unique abbreviations: `--open=` is --open-files-in-pager
-            opt = name.startswith("--") and len(name) >= 4 and any(o.startswith(name) for o in EXEC_OPTS)
-            if short or opt:
-                val = v + " " + (rest[j + 1]["v"] if j + 1 < len(rest) else "")
-                if ANY_REMOTE.search(val) or state.get("remote_data"):
-                    return "carries"
-        if base == "sed" and WORD.search(text) and SED_EXEC.search(text):
+    if base in DATA or base in COMPLEX:
+        # COMPLEX tools can run a program or write a file through their options or script (sed e and w, git -c
+        # and aliases, rg --pre, sort --compress-program, ...). Rather than list those, any ssh text in their own
+        # words, or stored earlier, asks; git keeps an exact allowlist for commit messages and log searches.
+        if base in COMPLEX and (ANY_REMOTE.search(text) or state.get("remote_data")) and not tool_plain(base, rest):
             return "carries"
-        script = " ".join(w["v"] for w in rest)
-        if base == "sed" and stdin and (SED_LOOSE_E.search(script) or SED_EXEC.search(script)
-                                        or any(re.match(r"-[A-Za-z]*f", w["v"]) for w in rest)
-                                        or any(w["v"].startswith(("-f", "--file")) for w in rest)):
-            return "carries"  # `... | sed e` runs each input line as a command: its script decides, not its words
-        if base == "git" and (WORD.search(text) or state.get("remote_data")):  # also `rebase -x 'sh s.sh'`
-            j = 0
-            while j < len(rest) and rest[j]["v"].startswith("-"):
-                o = rest[j]["v"]
-                if o in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"):
-                    j += 2
-                elif o in ("-p", "-P", "--paginate", "--no-pager", "--bare", "--no-optional-locks") or "=" in o:
-                    j += 1
-                else:
-                    return "carries"  # `--attr-source X push`: an unknown option may take the next word as its value
-            if j >= len(rest) or rest[j]["v"] not in GIT_SAFE:
-                return "carries"  # push to ssh://, submodule foreach, rebase -x, aliases: may reach a host
+        if base == "sed" and stdin and not sed_plain(rest):
+            return "carries"  # `... | sed 's/^/ /ge'` would run each input line: only plain scripts read stdin
         if WORD.search(text):
             # `echo 'ssh h ..' > x`, `sed -Ei`, `sort -ro`, `sed w`, `--output=`, `uniq - f`: too many ways for a data
             # command to store the text in a file, so any later command that may run one asks
