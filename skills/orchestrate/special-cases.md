@@ -1,6 +1,6 @@
 # Orchestrate: special cases
 
-Loaded by the orchestrate skill only when one of these applies. G is the run's state directory, R the repo.
+Loaded by the orchestrate skill only when one of these applies. G is the run's state directory, R the repo. Every case here uses the plain `worker`, never `worker-canary`.
 
 **No git repo.** Say so with the task table. Once it passes review, snapshot the tree into `G/base/` with `cp -a` (leave out `.git`, `.venv`, `node_modules` and build output). Wherever the skill says `git diff BASE`, use `diff -ruN -x .git -x .venv -x node_modules -x build G/base <dir>` (`diff -rq` for status). Reviewers accept a snapshot dir in place of BASE. Delete `G/base` before the final report.
 

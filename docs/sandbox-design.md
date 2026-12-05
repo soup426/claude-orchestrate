@@ -113,8 +113,8 @@ package installs, and the remote half of ssh (`inspector_guard.py`, since the sa
 
 ## Worker canary (2026-12-03, copy design 2026-12-04)
 
-The worker sandbox is in trial as a separate agent, `worker-canary`, a copy of the worker that the planner uses only
-when named. `worker` itself still passes through untouched until the canary has done real orchestrate tasks.
+The worker sandbox is in trial as a separate agent, `worker-canary`, a copy of the worker that orchestrate uses by default
+since 2026-12-04 for a code task in a git repo. `worker` itself, used for the special cases, network Checks and after a sandbox BLOCKED, still passes through untouched until the promotion below.
 
 - No network (`--unshare-net`; the worker's prompt already forbids installs), and nothing under `$XDG_RUNTIME_DIR`
   (it stays an empty tmpfs).
@@ -214,7 +214,7 @@ when named. `worker` itself still passes through untouched until the canary has 
 - Not covered yet: build tools that write caches under `~/.cache`, `~/.cargo` or `~/go` (read-only there), and
   variables the environment allowlist drops (`GOPATH`, `JAVA_HOME`, `IDF_PATH` unless the Check sources its own
   export script). The canary reports such failures as BLOCKED with the error, which is what the trial is for.
-- Promotion (the canary is the default worker since 2026-12-04, and the orchestrate skill logs each canary task in `~/.local/state/orchestrate/canary-runs.log`): once the last 3 runs in that log hold no BLOCKED-sandbox, add `worker` to `NET` and
+- Promotion (the canary is the default worker since 2026-12-04, and the orchestrate skill logs each canary task in `~/.local/state/orchestrate/canary-runs.log`): once the last 3 distinct runs (G) in that log hold no BLOCKED-sandbox, add `worker` to `NET` and
   `WRITERS`, move the Edit and Write hook into `worker.md`, make the copy-and-back steps the normal worker flow in the
   orchestrate skill, and delete `worker-canary.md`. That also narrows today's exposure of the unsandboxed worker,
   which changes live code as it edits when its repo is symlinked into live use (hooks, `~/.local/bin`, systemd
