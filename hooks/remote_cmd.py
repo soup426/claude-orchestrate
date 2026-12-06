@@ -102,13 +102,32 @@ SHELL_SET = re.compile(r"\$\{?(?:_|BASH_[A-Z]+|REPLY|FUNCNAME|OPTARG|MAPFILE|[@*
 EXPANSION_ASSIGN = re.compile(r"\$\{!?([A-Za-z_][A-Za-z0-9_]*)?[^}]*=|\$\(\([^)]*(?:[^=!<>]=[^=]|\+\+|--)")
 
 
-# arithmetic contexts in a parameter expansion: a subscript or a substring offset naming a variable
-ARITH_PARAM = re.compile(r"\$\{[#!]?[A-Za-z_0-9]+(?:\[[^\]]*[A-Za-z_]|:(?![-=?+])[^}]*[A-Za-z_])"
-                         r"|\$\[[^\]]*[A-Za-z_]")  # and the old `$[x]` arithmetic
+# expansions that only read a variable: $x, $1, ${x}, ${x:-w}, ${x#p}, ${x%p}, ${x/p/r}, ${x^}, ${x,}
+PLAIN_EXP = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|[0-9?#$!-]"
+                       r"|\{[A-Za-z_][A-Za-z0-9_]*(?:(?::?[-=?+]|##?|%%?|//?|\^\^?|,,?)[^}$`]*)?\})")
+SUBSCRIPT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\[[^\]]*[A-Za-z_$]")  # a[x]: bash evaluates x in a name
 ARITH_TESTS = {"-eq", "-ne", "-lt", "-le", "-gt", "-ge"}  # `[[ x -eq 1 ]]` evaluates x
 CODE = re.compile(r"\$\(|`")  # stored text that an arithmetic context would run
 # the text of a `$((...))` the lexer kept as a substitution: `(` arithmetic `)`, no command syntax or substitution
 ARITH = re.compile(r"\((?:[0-9A-Za-z_+*/%^~!=<>?:,.#\s-]|\$(?!\()|\([^()$`]*\))*\)")
+
+
+def evaluates(w, state):
+    """The word may make bash evaluate a variable's value as code: an expansion other than a plain read, arithmetic
+    naming a variable, a subscript naming one (even quoted: test -v 'a[x]'), or after declare/typeset/local an
+    assignment from a name (`declare -i y; y=x`)."""
+    v = w["v"]
+    if SUBSCRIPT.search(v) or any(re.search(r"[A-Za-z_]", a) for a in w.get("arith", [])):
+        return True
+    if state.get("declared") and ASSIGN.fullmatch(v) and re.search(r"[A-Za-z_]", v.partition("=")[2]):
+        return True
+    if not w["exp"]:
+        return False
+    for sub in w.get("subs", []):  # a $(...) is classified on its own
+        v = v.replace("$(" + sub + ")", "").replace("`" + sub + "`", "")
+    for a in w.get("arith", []):
+        v = v.replace("$(" + a + ")", "")
+    return "$" in PLAIN_EXP.sub("", v)
 
 
 def exp_assign(name, state):
@@ -541,7 +560,7 @@ def segment_class(seg, piped, after_ssh, depth, state):
     """One simple command. piped: a pipe ends here. after_ssh: the command left of that pipe is ssh, so the
     stdin is host output, not local content. state["remote_data"]: an earlier segment stored text naming a remote
     command (an assignment, a for list, a file written by echo or cat), which any later unknown command may run."""
-    result, stdin, explicit, extra, args, k, targets = "none", piped, False, [], [], 0, []
+    result, stdin, explicit, extra, args, k, targets, bodies = "none", piped, False, [], [], 0, [], []
     while k < len(seg):
         t = seg[k]
         if not t["op"]:
@@ -556,6 +575,8 @@ def segment_class(seg, piped, after_ssh, depth, state):
                 if WORD.search(body):
                     return "carries"  # an unquoted here-document runs its substitutions
                 state["wrote"] = True  # and one may write a file (ssh's config) for a later inline ssh
+            if not t.get("quoted"):
+                bodies.append({"v": body, "exp": True, "subs": []})  # its expansions are evaluated too
             stdin = explicit = True
             extra.append(body)
             k += 1
@@ -572,15 +593,16 @@ def segment_class(seg, piped, after_ssh, depth, state):
         for sub in args_or_target["subs"]:
             result = worst(result, classify(sub, depth + 1, state))
         k += 2
-    # bash evaluates the variables named in an arithmetic context ($((x)), ${a[x]}, ${s:x}), and a subscript in a
-    # value there runs its $(...): `x='a[$(ssh h id)]'; echo $((x))`
-    if any(w["exp"] and (ARITH_PARAM.search(w["v"]) or any(re.search(r"[A-Za-z_]", a) for a in w.get("arith", [])))
-           for w in args + targets) \
-            or (args[:1] and args[0]["v"] == "[[" and any(w["v"] in ARITH_TESTS for w in args)):
+    # Once the command stored text that can hold code, bash may run it from any evaluating expansion: arithmetic
+    # ($((x)), $[x], ${a[x]}, ${s:x}, [[ x -eq 1 ]], `y=x` after declare -i), indirection (${!x}), prompt
+    # expansion (${x@P}), a subscript in a name (test -v a[x], printf -v a[x]). Rather than list them, any
+    # expansion beyond the plain forms counts: `x='a[$(ssh h id)]'; echo ${!x}`
+    if state.get("stored_code") and (
+            any(evaluates(w, state) for w in args + targets + bodies)
+            or (args[:1] and args[0]["v"] == "[[" and any(w["v"] in ARITH_TESTS for w in args))):
         if state.get("remote_data"):
             return "carries"
-        if state.get("stored_code"):
-            state["wrote"] = True  # the stored command may write a file, ssh's config say
+        state["wrote"] = True  # the stored command may write a file, ssh's config say
     for w in args:
         for sub in w["subs"]:
             if stdin and WORD.search(sub):
@@ -646,6 +668,8 @@ def segment_class(seg, piped, after_ssh, depth, state):
         return worst(result, c)
     if base in ("scp", "rsync", "sftp", "ssh-copy-id"):
         return "carries"
+    if base in ("declare", "typeset", "local", "readonly"):
+        state["declared"] = True  # `declare -i y`: a later `y=x` evaluates x (see evaluates)
     if base in ("export", "set") or (base == "printf" and any(w["v"].startswith("-v") for w in rest)):
         state["assigned"] = True  # `set -- --pre=sh`, `printf -v x ...`, `export x=...` set variables
         if any(w["exp"] or CODE.search(w["v"]) for w in rest):
