@@ -606,7 +606,8 @@ def segment_class(seg, piped, after_ssh, depth, state):
             state["stored_code"] = True
         lead_remote = lead_remote or bool(ANY_REMOTE.search(val))
         lead += 1
-    cmd = next((w["v"] for w in args[lead:] if w["v"] not in KEYWORDS), "")
+    # `command test -v "$x"` and `builtin printf -v ...` run the same builtin
+    cmd = next((w["v"] for w in args[lead:] if w["v"] not in KEYWORDS | {"command", "builtin"}), "")
     names_var = (cmd in ("test", "[", "[[") and any(w["v"] in ("-v", "-R") for w in args)) \
         or (cmd == "printf" and any(w["v"].startswith("-v") for w in args)) or cmd == "unset"
     if state.get("stored_code") and (
