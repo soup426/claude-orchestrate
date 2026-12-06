@@ -413,6 +413,36 @@ c inline "ssh h1 uptime | sort -u; ssh h2 uptime"
 c inline "ssh h1 uptime | sort | uniq -c; ssh h2 'df -h /'"
 c inline "ssh h1 'cat x' | sed -n '1,3p'; ssh h2 uptime"
 c inline "for h in a b; do echo \$h; done; ssh h1 uptime"
+# fifth review: here-document delimiters bash reads differently, shell-set variables, SendEnv, more read-only commands
+c carries $'cat <<\\EOF\nhi\nEOF\nssh h \'sh -s\' < evil.sh\n\\EOF'
+c carries $'cat <<-\\EOF\nhi\nEOF\nssh h \'sh -s\' < evil.sh\n\\EOF'
+c carries $'cat <<E\\OF\nhi\nEOF\nssh h \'sh -s\' < evil.sh\nE\\OF'
+c carries $'cat <<E"O"F\nhi\nEOF\nssh h id'
+c carries $'cat <<EOF >/dev/null\n$(echo Host > c)\nEOF\nssh h id'
+c carries "echo \${x:=--pre=sh}; rg ssh \$x f"
+c carries "echo --pre=sh; rg ssh \$_ f"
+c carries "echo --compress-program=sh; sort \$_ 'ssh h id'"
+c carries "rg ssh \$BASH_COMMAND f"
+c carries "LC_ALL=\$(cat evil.sh); ssh h 'eval \"\$LC_ALL\"'"
+c carries "printf -v LC_ALL '%s' \"\$(cat f)\"; ssh h id"
+c carries "export LC_ALL=\$(cat f); ssh h id"
+c carries "find . -name x -delete; ssh h id"
+c none $'cat <<\'EOF\'\nssh h id\nEOF'
+c none $'cat <<"EOF"\nssh h id\nEOF'
+c inline $'cat <<EOF\nhi\nEOF\nssh h uptime'
+c inline "set -euo pipefail; ssh h uptime"
+c inline "export LC_ALL=C; ssh h uptime"
+c inline "command -v ssh >/dev/null && ssh h uptime"
+c inline "ping -c1 h && ssh h uptime"
+c inline "uptime; hostname; ssh h uptime"
+c inline "find . -name x | head; ssh h uptime"
+c inline "out=abc; ssh h uptime"
+c carries "set -- --pre=sh; rg ssh \$1 f"
+c carries ": \${x:=\$(cat f)}; ssh h id"
+c carries "for LC_ALL in \$(cat f); do ssh h id; done"
+c carries "find . -name x -exec touch c \\; ; ssh h id"
+c carries $'cat <<\'E\'F\nEF\nssh h id\nE\nEF'
+c inline "command -v ssh && ssh h uptime"
 # real probe shapes that must stay prompt-free
 c inline "ssh -o BatchMode=yes -o ConnectTimeout=5 h 'journalctl -n 5' 2>&1 | tail -3"
 c inline "estate-warm h1 h2 && ssh h1 uptime; ssh h2 'df -h /'"

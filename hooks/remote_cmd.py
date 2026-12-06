@@ -26,7 +26,10 @@ one of these shapes, and nothing else in the command can feed or run a remote co
 A segment "wrote" (seg_writes) if it has an output redirect, runs any command outside READ_ONLY, or uses a
 READ_ONLY one in a writing form. An inline ssh after such a segment is "carries": the file may be ssh's config (a
 Host block with a ProxyCommand or a forward), under any spelling of its path. A $(...) with no ssh word is still
-scanned for writes, and a command with a `for` loop is read twice, since the body runs again.
+scanned for writes, and a command with a `for` loop is read twice, since the body runs again. An inline ssh after
+an assignment from an expansion (`LC_ALL=$(cat f)`, export, printf -v, a for list, `${x:=...}`) is "carries" too,
+as ssh may send the variable (SendEnv). A here-document delimiter other than a plain or wholly quoted word
+(`<<\\EOF`, `<<E"O"F`) is a parse error: bash would end the body somewhere else.
 Groups, subshells, functions, case, while and until, process substitution, `<&`, a variable, glob or brace as the
 command word, a parse error and a command over MAX_LEN characters are all "carries". A $(...) or backtick is
 classified on its own, and is "carries" when its segment has stdin. main-bash-cap-gate.sh asks before a "carries"
@@ -89,7 +92,13 @@ CONFIG_READERS = {"git", "rg", "ugrep", "less", "grep", "egrep", "fgrep"}
 READ_ONLY = {"cat", "grep", "egrep", "fgrep", "rg", "ugrep", "echo", "printf", "head", "tail", "cut", "wc", "tr",
              "diff", "ls", "stat", "jq", "true", "false", "test", "[", "[[", "column", "nl", "tac", "cmp", "comm",
              "ssh-add", "basename", "dirname", "realpath", "readlink", "date", "sleep", "pwd", "cd", "sort", "uniq",
-             "sed", "git", "ssh", "for", "estate-warm"}
+             "sed", "git", "ssh", "for", "estate-warm", "set", "export", "unset", ":", "hostname", "uptime", "uname",
+             "id", "whoami", "ping", "dig", "ss", "df", "du", "ps", "free", "which", "type", "find"}
+FIND_WRITES = re.compile(r"-(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)")
+# variables bash sets from the command itself: $_ (the last word of the previous command), positional ones (set --)
+SHELL_SET = re.compile(r"\$\{?(?:_|BASH_[A-Z]+|REPLY|FUNCNAME|OPTARG|MAPFILE|[@*0-9])")
+# `${x:=v}`, `${x=v}` assign as they expand, and `$((x=1))` too
+EXPANSION_ASSIGN = re.compile(r"\$\{[^}]*=|\$\(\(")
 OUT_REDIRS = {">", ">>", ">|", ">&", "&>", "&>>", "<>"}
 # long options of rg, ugrep, grep and sort that run a program or load options, matched by any abbreviation
 RUN_OPTS = ("--pre", "--pre-glob", "--compress-program", "--filter", "--hostname-bin", "--pager", "--files0-from",
@@ -113,6 +122,8 @@ def risky(w, state):
     option if the command wrote one. Otherwise: an unquoted expansion (it word-splits), a quoted one at the start of
     the word, a $(...), ${...} or $'...' (their value is in the command), and any brace (it expands its own text)."""
     touched = state.get("assigned") or state.get("remote_data") or state.get("wrote")
+    if w["exp"] and SHELL_SET.search(w["v"]):
+        return True  # `echo --pre=sh; rg ssh $_ f`: bash sets these from the command itself
     if w["exp"]:
         if not (w["subs"] or "${" in w["v"] or "$'" in w["v"] or touched):
             return False
@@ -370,9 +381,9 @@ def lex(text):
             if o in ("<<", "<<-"):
                 while i < n and text[i] in " \t":
                     i += 1
-                m = re.match(r"(['\"]?)([^\s'\";&|<>()]+)\1", text[i:])
-                if not m:
-                    raise Unparsed("here-document without a delimiter")
+                m = re.match(r"(['\"]?)([A-Za-z0-9_.-]+)\1(?=[\s;&|<>()]|$)", text[i:])
+                if not m:  # `<<\EOF`, `<<E"O"F`: bash's delimiter differs from the text, so where the body ends too
+                    raise Unparsed("here-document delimiter this lexer does not read as bash does")
                 t["quoted"] = bool(m.group(1))  # an unquoted body still runs its $(...) and backticks
                 pending.append((t, m.group(2)))
                 i += m.end()
@@ -504,8 +515,10 @@ def segment_class(seg, piped, after_ssh, depth, state):
         v, tgt = t["v"], (seg[k + 1] if k + 1 < len(seg) and not seg[k + 1]["op"] else None)
         if v in ("<<", "<<-"):
             body = t.get("body", "")
-            if not t.get("quoted") and ("$(" in body or "`" in body) and WORD.search(body):
-                return "carries"  # an unquoted here-document runs its substitutions
+            if not t.get("quoted") and ("$(" in body or "`" in body):
+                if WORD.search(body):
+                    return "carries"  # an unquoted here-document runs its substitutions
+                state["wrote"] = True  # and one may write a file (ssh's config) for a later inline ssh
             stdin = explicit = True
             extra.append(body)
             k += 1
@@ -535,6 +548,8 @@ def segment_class(seg, piped, after_ssh, depth, state):
             val = val.replace("$(" + sub + ")", "").replace("`" + sub + "`", "")
         if args[i]["v"] not in KEYWORDS:
             state["assigned"] = True  # a later $NAME may hold a value from this command (see risky)
+            if args[i]["exp"]:
+                state["exp_assigned"] = True  # `LC_ALL=$(cat f); ssh h ...`: ssh may send it (SendEnv)
         if args[i]["v"] not in KEYWORDS and ANY_REMOTE.search(val):
             state["remote_data"] = True  # `cmd='ssh h ...'`: a later command may run it
             prefix_remote = True  # `GIT_PAGER='ssh h ...' git log`: or this one, through its environment
@@ -548,6 +563,8 @@ def segment_class(seg, piped, after_ssh, depth, state):
         return "carries"  # a glob or brace command word hides its name: `/usr/bin/ss[h]`, `{ss,}h`
     if v == "for":
         state["assigned"] = state["loop"] = True  # classify() reads the body a second time
+        if any(w["exp"] for w in args[i + 1:]):
+            state["exp_assigned"] = True
         if any(WORD.search(w["v"]) for w in args[i + 1:]):
             state["remote_data"] = True
         return result  # `for x in WORDS`: data
@@ -571,11 +588,17 @@ def segment_class(seg, piped, after_ssh, depth, state):
         if prefix_exp:
             return "carries"
         c = ssh_class(rest, stdin)
-        if c == "inline" and state.get("wrote"):
-            return "carries"  # an earlier segment wrote a file, maybe ssh's config: its Host block applies here
+        if c == "inline" and (state.get("wrote") or state.get("exp_assigned")):
+            # an earlier segment wrote a file, maybe ssh's config (its Host block applies here), or set a variable
+            # from an expansion, which ssh may send (SendEnv LC_*)
+            return "carries"
         return worst(result, c)
     if base in ("scp", "rsync", "sftp", "ssh-copy-id"):
         return "carries"
+    if base in ("export", "set") or (base == "printf" and any(w["v"].startswith("-v") for w in rest)):
+        state["assigned"] = True  # `set -- --pre=sh`, `printf -v x ...`, `export x=...` set variables
+        if any(w["exp"] for w in rest):
+            state["exp_assigned"] = True
     if base in DATA or base in COMPLEX:
         # COMPLEX tools can run a program or write a file through their options or script (sed e and w, git -c
         # and aliases, rg --pre, sort --compress-program, ...). Rather than list those, any ssh text in their own
@@ -585,8 +608,6 @@ def segment_class(seg, piped, after_ssh, depth, state):
             return "carries"
         if base == "sed" and stdin and not sed_plain(rest, state):
             return "carries"  # `... | sed 's/^/ /ge'` would run each input line: only plain scripts read stdin
-        if base == "printf" and any(w["v"].startswith("-v") for w in rest):
-            state["assigned"] = True  # `printf -v x ...` sets a variable
         if WORD.search(text):
             # `echo 'ssh h ..' > x`, `sed -Ei`, `sort -ro`, `sed w`, `--output=`, `uniq - f`: too many ways for a data
             # command to store the text in a file, so any later command that may run one asks
@@ -623,8 +644,12 @@ def seg_writes(seg, words, state):
     if i >= len(names):
         return False
     base, rest, opts = os.path.basename(names[i]), words[i + 1:], names[i + 1:]
+    if names[:1] == ["command"] and base in ("-v", "-V"):
+        return False  # only looks the name up
     if base not in READ_ONLY:
         return True
+    if base == "find":
+        return any(FIND_WRITES.match(n) for n in opts)
     short = [n for n in opts if n.startswith("-") and not n.startswith("--")]
     if base == "sort":
         return any(n.startswith("--o") for n in opts) or any("o" in n for n in short)
@@ -668,6 +693,8 @@ def classify(text, depth=0, state=None):
     state = {} if state is None else state
     if depth > 6 or len(text) > MAX_LEN:
         return "carries"
+    if EXPANSION_ASSIGN.search(text):
+        state["assigned"] = state["exp_assigned"] = True  # `echo ${x:=--pre=sh}; rg ssh $x f`
     if not WORD.search(text) and not state.get("remote_data"):
         if depth:
             scan_writes(text, depth, state)
