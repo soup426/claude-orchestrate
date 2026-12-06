@@ -103,7 +103,8 @@ EXPANSION_ASSIGN = re.compile(r"\$\{!?([A-Za-z_][A-Za-z0-9_]*)?[^}]*=|\$\(\([^)]
 
 
 # arithmetic contexts in a parameter expansion: a subscript or a substring offset naming a variable
-ARITH_PARAM = re.compile(r"\$\{[#!]?[A-Za-z_0-9]+(?:\[[^\]]*[A-Za-z_]|:(?![-=?+])[^}]*[A-Za-z_])")
+ARITH_PARAM = re.compile(r"\$\{[#!]?[A-Za-z_0-9]+(?:\[[^\]]*[A-Za-z_]|:(?![-=?+])[^}]*[A-Za-z_])"
+                         r"|\$\[[^\]]*[A-Za-z_]")  # and the old `$[x]` arithmetic
 ARITH_TESTS = {"-eq", "-ne", "-lt", "-le", "-gt", "-ge"}  # `[[ x -eq 1 ]]` evaluates x
 CODE = re.compile(r"\$\(|`")  # stored text that an arithmetic context would run
 # the text of a `$((...))` the lexer kept as a substitution: `(` arithmetic `)`, no command syntax or substitution
