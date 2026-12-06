@@ -100,4 +100,4 @@ Invoke the `reflect` skill if the run had a FAIL round, a FAILED or BLOCKED work
 
 ## Special cases (read `special-cases.md` first)
 
-No git repo. A file two tasks must both change. Test data standing in for a live system. A test for an unbounded read. A command that rewrites build config. Work that runs on hardware or a serial port. A review over about 1000 changed lines or a file over 800. A new repo or new module of about 300 lines or more (audit). A Check that cannot finish in 10 minutes. A change to an agent file.
+No git repo. A file two tasks must both change. Test data standing in for a live system. A test for an unbounded read. A command that rewrites build config. Work that runs on hardware or a serial port. A review over about 1000 changed lines or a file over 800. A new repo or new module of about 300 lines or more (audit). A Check that cannot finish in 10 minutes. A change to an agent file. The workflow-drift notice or a hook that differs from the repo. A hook or gate that classifies shell command text.
