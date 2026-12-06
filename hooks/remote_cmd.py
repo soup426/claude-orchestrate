@@ -359,7 +359,11 @@ def lex(text):
             return k + 1
         if j + 1 < n and text[j + 1] == "(":
             inner, e = subst(j + 2, ")")
-            w["subs"].append(inner)
+            if text[j + 2:j + 3] == "(" and ARITH.fullmatch(inner) \
+                    and not re.search(r"[A-Za-z0-9_]\s+[A-Za-z_$]", inner):
+                w.setdefault("arith", []).append(inner)  # `$((60*5))`: arithmetic, not a command to classify
+            else:
+                w["subs"].append(inner)  # a backtick `(cmd)` has the same text: only a `$((` is arithmetic
             w["v"] += text[j:e]
             return e
         w["v"] += "$"
@@ -728,8 +732,6 @@ def classify(text, depth=0, state=None):
     state = {} if state is None else state
     if depth > 6 or len(text) > MAX_LEN:
         return "carries"
-    if depth and ARITH.fullmatch(text) and not re.search(r"[A-Za-z0-9_]\s+[A-Za-z_$]", text):
-        return "none"  # `$((60*5))`: arithmetic, not a command (two words in a row would be one: `$( (touch c))`)
     if not WORD.search(text) and not state.get("remote_data"):
         if depth:
             scan_writes(text, depth, state)
