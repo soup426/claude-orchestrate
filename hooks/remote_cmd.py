@@ -102,6 +102,10 @@ SHELL_SET = re.compile(r"\$\{?(?:_|BASH_[A-Z]+|REPLY|FUNCNAME|OPTARG|MAPFILE|[@*
 EXPANSION_ASSIGN = re.compile(r"\$\{!?([A-Za-z_][A-Za-z0-9_]*)?[^}]*=|\$\(\([^)]*(?:[^=!<>]=[^=]|\+\+|--)")
 
 
+# arithmetic contexts in a parameter expansion: a subscript or a substring offset naming a variable
+ARITH_PARAM = re.compile(r"\$\{[#!]?[A-Za-z_0-9]+(?:\[[^\]]*[A-Za-z_]|:(?![-=?+])[^}]*[A-Za-z_])")
+ARITH_TESTS = {"-eq", "-ne", "-lt", "-le", "-gt", "-ge"}  # `[[ x -eq 1 ]]` evaluates x
+CODE = re.compile(r"\$\(|`")  # stored text that an arithmetic context would run
 # the text of a `$((...))` the lexer kept as a substitution: `(` arithmetic `)`, no command syntax or substitution
 ARITH = re.compile(r"\((?:[0-9A-Za-z_+*/%^~!=<>?:,.#\s-]|\$(?!\()|\([^()$`]*\))*\)")
 
@@ -536,7 +540,7 @@ def segment_class(seg, piped, after_ssh, depth, state):
     """One simple command. piped: a pipe ends here. after_ssh: the command left of that pipe is ssh, so the
     stdin is host output, not local content. state["remote_data"]: an earlier segment stored text naming a remote
     command (an assignment, a for list, a file written by echo or cat), which any later unknown command may run."""
-    result, stdin, explicit, extra, args, k = "none", piped, False, [], [], 0
+    result, stdin, explicit, extra, args, k, targets = "none", piped, False, [], [], 0, []
     while k < len(seg):
         t = seg[k]
         if not t["op"]:
@@ -563,9 +567,19 @@ def segment_class(seg, piped, after_ssh, depth, state):
             if v == "<<<":
                 extra.append(tgt["v"])
         args_or_target = tgt
+        targets.append(tgt)
         for sub in args_or_target["subs"]:
             result = worst(result, classify(sub, depth + 1, state))
         k += 2
+    # bash evaluates the variables named in an arithmetic context ($((x)), ${a[x]}, ${s:x}), and a subscript in a
+    # value there runs its $(...): `x='a[$(ssh h id)]'; echo $((x))`
+    if any(w["exp"] and (ARITH_PARAM.search(w["v"]) or any(re.search(r"[A-Za-z_]", a) for a in w.get("arith", [])))
+           for w in args + targets) \
+            or (args[:1] and args[0]["v"] == "[[" and any(w["v"] in ARITH_TESTS for w in args)):
+        if state.get("remote_data"):
+            return "carries"
+        if state.get("stored_code"):
+            state["wrote"] = True  # the stored command may write a file, ssh's config say
     for w in args:
         for sub in w["subs"]:
             if stdin and WORD.search(sub):
@@ -580,6 +594,8 @@ def segment_class(seg, piped, after_ssh, depth, state):
             val = val.replace("$(" + sub + ")", "").replace("`" + sub + "`", "")
         if args[i]["v"] not in KEYWORDS:
             state["assigned"] = True  # a later $NAME may hold a value from this command (see risky)
+            if args[i]["exp"] or CODE.search(val):
+                state["stored_code"] = True  # an arithmetic context would run it: `x='a[$(touch c)]'`
             if args[i]["exp"]:
                 exp_assign(args[i]["v"].partition("=")[0], state)  # `LC_ALL=$(cat f); ssh h ...`
         if args[i]["v"] not in KEYWORDS and ANY_REMOTE.search(val):
@@ -595,6 +611,8 @@ def segment_class(seg, piped, after_ssh, depth, state):
         return "carries"  # a glob or brace command word hides its name: `/usr/bin/ss[h]`, `{ss,}h`
     if v == "for":
         state["assigned"] = state["loop"] = True  # classify() reads the body a second time
+        if any(w["exp"] or CODE.search(w["v"]) for w in args[i + 1:]):
+            state["stored_code"] = True
         if i + 1 < len(args) and any(w["exp"] for w in args[i + 2:]):
             exp_assign(args[i + 1]["v"], state)
         if any(WORD.search(w["v"]) for w in args[i + 1:]):
@@ -629,6 +647,8 @@ def segment_class(seg, piped, after_ssh, depth, state):
         return "carries"
     if base in ("export", "set") or (base == "printf" and any(w["v"].startswith("-v") for w in rest)):
         state["assigned"] = True  # `set -- --pre=sh`, `printf -v x ...`, `export x=...` set variables
+        if any(w["exp"] or CODE.search(w["v"]) for w in rest):
+            state["stored_code"] = True
         if base == "set" and any(w["v"] == "allexport" or re.fullmatch(r"-[A-Za-z]*a[A-Za-z]*", w["v"])
                                  for w in rest):
             state["allexport"] = True  # `set -a`: every later assignment is exported
@@ -753,7 +773,7 @@ def segments(toks, depth, state):
         # of an unquoted here-document (not in single-quoted remote text)
         src = t.get("body", "") if t["op"] and not t.get("quoted") else (t["v"] if not t["op"] and t["exp"] else "")
         for m in EXPANSION_ASSIGN.finditer(src):
-            state["assigned"] = True  # `echo ${x:=--pre=sh}; rg ssh $x f`
+            state["assigned"] = state["stored_code"] = True  # `echo ${x:=--pre=sh}; rg ssh $x f`
             exp_assign(m.group(1) or "", state)
         if not (t["op"] and t["v"] in SEPS):
             seg.append(t)
