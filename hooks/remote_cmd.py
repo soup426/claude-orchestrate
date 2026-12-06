@@ -15,15 +15,20 @@ one of these shapes, and nothing else in the command can feed or run a remote co
     file through their options or script, so when their own words name ssh, or ssh text was stored earlier in the
     command, they pass only in a plain form (a sed script, read left to right, of print, delete and s commands with
     plain flags; git commit, log, show, diff, status or add with allowlisted options; rg, ugrep and sort without a
-    program option), with no expansion and no glob or brace that could become an option (a git -m message may be an
-    expansion); a sed fed by stdin always needs a plain script
+    program option), with no expansion and no glob or brace that could become an option (a git commit -m message
+    may be a quoted expansion), and git, rg, ugrep and less never pass after a command stored ssh text where it
+    could become their config (a file write, a tool that writes files, an assignment); a sed fed by stdin always
+    needs a plain script
   - an assignment, a `for NAME in WORDS` header, a keyword (if, then, do, done, ...), or any other command whose
     own words never mention ssh, scp, rsync or sftp, which reads no local stdin, and which comes after no
     assignment, for list or data command whose text names ssh (it might run that text from a variable or file)
-Groups, subshells, functions, case, while and until, process substitution, `<&`, a variable as the command word,
-a parse error and a command over MAX_LEN characters are all "carries". A $(...) or backtick is classified on its
-own, and is "carries" when its segment has stdin. main-bash-cap-gate.sh asks before a "carries" command while
-review is owed.
+An inline ssh in a command that also names ssh's config file (~/.ssh, ssh_config) is "carries".
+Groups, subshells, functions, case, while and until, process substitution, `<&`, a variable, glob or brace as the
+command word, a parse error and a command over MAX_LEN characters are all "carries". A $(...) or backtick is
+classified on its own, and is "carries" when its segment has stdin. main-bash-cap-gate.sh asks before a "carries"
+command while review is owed.
+Known limit: it reads the text, so a name hidden by quoting (s''sh) or built at run time with no ssh, scp, rsync or
+sftp word in the command is "none", as it never reaches the gate's own ssh match either.
 """
 import os
 import re
@@ -70,23 +75,32 @@ REMOTE_CARRY = re.compile(
     r"|\|&?[\s({]*+" + _WRAP + _PATH
     + r"(?:(?:ba|z|da|k|c|tc|fi)?sh|busybox|python[0-9.]*|perl|ruby|node|nodejs|deno|php|lua)\b")
 COMPLEX = {"sed", "git", "sort", "rg", "ugrep", "less"}
+# data commands that cannot write a file through their own options (tee, sort -o, uniq OUT, sed -i, ssh-keygen -f,
+# ugrep --save-config can), and git in the plain form tool_plain allows
+NO_FILE_WRITE = (DATA - {"tee", "sort", "uniq", "ssh-keygen", "ssh-add", "rg", "ugrep", "less"}) | {"git"}
 # long options of rg, ugrep and sort that run a program, matched by any abbreviation (--pre, --pr, ...)
-RUN_OPTS = ("--pre", "--pre-glob", "--compress-program", "--filter", "--hostname-bin", "--pager", "--files0-from")
+RUN_OPTS = ("--pre", "--pre-glob", "--compress-program", "--filter", "--hostname-bin", "--pager", "--files0-from",
+            "--config")
+SSH_CONFIG = re.compile(r"ssh_config|\.ssh(?:/config|/?(?![\w./-]))")  # a path ssh reads its config from
 # git with ssh text in its words: only these subcommands, with no global options and only these options
 GIT_PLAIN_SUBS = {"commit", "log", "show", "diff", "status", "add"}
 GIT_PLAIN_OPT = re.compile(r"-(?:[qamvsnp]|am|[0-9]+|-(?:quiet|amend|no-edit|oneline|stat|name-only|name-status|all"
                            r"|graph|decorate|grep|author|since|until|(?:grep|author|since|until|format|pretty)=.*))",
                            re.S)
 # a sed script fed by stdin: s commands with plain flags, addresses, and commands that only print or delete
-SED_S = re.compile(r"s(?P<d>[^\\\n\sA-Za-z0-9])(?:\\.|(?!(?P=d)).)*(?P=d)(?:\\.|(?!(?P=d)).)*(?P=d)[gpIiMm0-9]*", re.S)
+SED_S = re.compile(r"s(?P<d>[^\\\n\sA-Za-z0-9])(?:\\.|(?!(?P=d))[^\\])*+(?P=d)(?:\\.|(?!(?P=d))[^\\])*+(?P=d)"
+                   r"[gpIiMm0-9]*", re.S)  # possessive, and a backslash only as an escape: no backtracking
 SED_ADDR = re.compile(r"[0-9]+(?:~[0-9]+)?|\$|/(?:\\.|[^/\\])*/[IM]*", re.S)
 SED_ADDR2 = re.compile(r"[+~][0-9]+")
 SED_SIMPLE = set("pdnNgGhHx=}")  # commands that only print, delete, move lines or close a block
 
 
 def risky(w):
-    """A word whose value is not in the text: an expansion, or a glob or brace that could become an option."""
-    return w["exp"] or (w.get("glob") and (w["v"].startswith(tuple("-*?[{")) or "{" in w["v"]))
+    """A word that could become an option at run time: an unquoted expansion (it word-splits), a quoted one at the
+    start of the word, or a glob or brace that could expand to a name starting with -."""
+    if w["exp"]:
+        return bool(w.get("uq") or w.get("glob")) or w["v"][:1] in ("", "-", "$", "`")
+    return bool(w.get("glob")) and (w["v"].startswith(tuple("-*?[{")) or "{" in w["v"])
 
 
 def sed_script_plain(s):
@@ -139,8 +153,10 @@ def sed_script_plain(s):
             return False  # `s/a/b/ e`, `p w f`: text after a command that is not a separator
 
 
-def tool_plain(base, rest):
+def tool_plain(base, rest, state):
     """A COMPLEX tool used only in ways that cannot run a program: then ssh text in its words is just text."""
+    if base in ("git", "rg", "ugrep", "less") and state.get("cfg_data"):
+        return False  # stored text may be their config: .git/config, a hook, RIPGREP_CONFIG_PATH, ugrep --config
     if base == "sed":
         return sed_plain(rest)
     if base == "git":
@@ -151,8 +167,9 @@ def tool_plain(base, rest):
         if risky(w):
             return False  # `x='--pre=ssh'; rg $x ...`
         name = w["v"].split("=", 1)[0]
-        if name.startswith("--") and len(name) > 2 and any(o.startswith(name) for o in RUN_OPTS):
-            return False
+        if name.startswith("---") or (name.startswith("--") and len(name) > 2 and any(o.startswith(name)
+                                                                                        for o in RUN_OPTS)):
+            return False  # ugrep reads a config file from ---FILE as from --config=FILE
     return True
 
 
@@ -160,8 +177,9 @@ def git_plain(rest):
     if not rest or rest[0]["v"] not in GIT_PLAIN_SUBS or risky(rest[0]):
         return False
     for j, w in enumerate(rest[1:], 1):
-        if risky(w) and not (w["exp"] and not w.get("glob") and rest[j - 1]["v"] in ("-m", "-am", "--message")):
-            return False  # an expansion only as a commit message: `git commit -m "$(cat <<'EOF' ...)"`
+        if risky(w) and not (rest[0]["v"] == "commit" and w["exp"] and not w.get("uq") and not w.get("glob")
+                             and rest[j - 1]["v"] in ("-m", "-am", "--message")):
+            return False  # a quoted expansion only as a commit message: `git commit -m "$(cat <<'EOF' ...)"`
     return all(GIT_PLAIN_OPT.fullmatch(w["v"]) for w in rest[1:] if w["v"].startswith("-"))
 
 
@@ -175,7 +193,7 @@ def sed_plain(rest):
         if v in ("-e", "--expression"):
             if j + 1 >= len(rest):
                 return False
-            scripts.append(rest[j + 1]["v"])
+            scripts.append(rest[j + 1])
             j += 2
             continue
         if v.startswith("-"):
@@ -183,9 +201,10 @@ def sed_plain(rest):
                                 r"|in-place)", v):
                 return False  # -f, -w, --file, --expression=...: read a script from a file, or hide the script
         elif not scripts:
-            scripts.append(v)  # the first operand is the script, the rest are input files
+            scripts.append(rest[j])  # the first operand is the script, the rest are input files
         j += 1
-    return bool(scripts) and all(sed_script_plain(s) for s in scripts)
+    # no expansion anywhere in a script: "s/a/$y/" becomes an e flag when y='x/e'
+    return bool(scripts) and all(not w["exp"] and sed_script_plain(w["v"]) for w in scripts)
 
 
 _END = r"(?![^\s;&|])"
@@ -270,6 +289,8 @@ def lex(text):
 
     def dollar(j, w, in_dq=False):  # text[j] == "$": consume an expansion into word w, return the next index
         w["exp"] = True
+        if not in_dq:
+            w["uq"] = True  # unquoted: its value is word-split, so one word can become several options
         if j + 1 < n and text[j + 1] == "'" and in_dq:
             w["v"] += "$"  # inside double quotes `$'` is a literal dollar and quote
             return j + 1
@@ -364,6 +385,7 @@ def lex(text):
                 elif c == "`":
                     inner, i = subst(i + 1, "`")
                     w["exp"] = True
+                    w["v"] += "`"  # marks where the output lands, for risky()
                     w["subs"].append(inner)
                 else:
                     w["v"] += c
@@ -373,7 +395,8 @@ def lex(text):
         elif ch == "`":
             inner, i = subst(i + 1, "`")
             w = word()
-            w["exp"] = True
+            w["exp"] = w["uq"] = True  # unquoted: its output is word-split
+            w["v"] += "`"
             w["subs"].append(inner)
         else:
             w = word()
@@ -451,7 +474,7 @@ def segment_class(seg, piped, after_ssh, depth, state):
     """One simple command. piped: a pipe ends here. after_ssh: the command left of that pipe is ssh, so the
     stdin is host output, not local content. state["remote_data"]: an earlier segment stored text naming a remote
     command (an assignment, a for list, a file written by echo or cat), which any later unknown command may run."""
-    result, stdin, explicit, extra, args, k = "none", piped, False, [], [], 0
+    result, stdin, explicit, extra, args, k, writes = "none", piped, False, [], [], 0, False
     while k < len(seg):
         t = seg[k]
         if not t["op"]:
@@ -475,6 +498,8 @@ def segment_class(seg, piped, after_ssh, depth, state):
                 stdin = explicit = True
             if v == "<<<":
                 extra.append(tgt["v"])
+        elif tgt["v"] != "/dev/null" and not (v == ">&" and re.fullmatch(r"[0-9]+|-", tgt["v"])):
+            writes = True  # an output redirect into a file
         args_or_target = tgt
         for sub in args_or_target["subs"]:
             result = worst(result, classify(sub, depth + 1, state))
@@ -492,7 +517,7 @@ def segment_class(seg, piped, after_ssh, depth, state):
         for sub in args[i]["subs"]:  # `out=$(ssh h ...)` stores host output; the $(...) was classified above
             val = val.replace("$(" + sub + ")", "").replace("`" + sub + "`", "")
         if args[i]["v"] not in KEYWORDS and ANY_REMOTE.search(val):
-            state["remote_data"] = True  # `cmd='ssh h ...'`: a later command may run it
+            state["remote_data"] = state["cfg_data"] = True  # `cmd='ssh h ...'`: a later command may run it
             prefix_remote = True  # `GIT_PAGER='ssh h ...' git log`: or this one, through its environment
         if args[i]["v"] not in KEYWORDS and args[i]["exp"]:
             prefix_exp = True  # `LC_X=$(cat f) ssh h ...`: ssh may send the value (SendEnv)
@@ -500,11 +525,11 @@ def segment_class(seg, piped, after_ssh, depth, state):
     if i == len(args):
         return result
     v = args[i]["v"]
-    if args[i]["exp"] or v in COMPOUND:
-        return "carries"
+    if args[i]["exp"] or v in COMPOUND or (args[i].get("glob") and v not in ("[", "[[")):
+        return "carries"  # a glob or brace command word hides its name: `/usr/bin/ss[h]`, `{ss,}h`
     if v == "for":
         if any(WORD.search(w["v"]) for w in args[i + 1:]):
-            state["remote_data"] = True
+            state["remote_data"] = state["cfg_data"] = True
         return result  # `for x in WORDS`: data
     if v == "timeout":
         i += 1
@@ -515,7 +540,7 @@ def segment_class(seg, piped, after_ssh, depth, state):
         if i + 1 < len(args) and args[i + 1]["v"] in ("-v", "-V"):
             return result  # only looks the name up
         i += 1
-    if i >= len(args) or args[i]["exp"]:
+    if i >= len(args) or args[i]["exp"] or args[i].get("glob"):
         return "carries"
     base = os.path.basename(args[i]["v"])
     rest = args[i + 1:]
@@ -523,21 +548,32 @@ def segment_class(seg, piped, after_ssh, depth, state):
     if prefix_remote and base != "ssh":
         return "carries"
     if base == "ssh":
-        return "carries" if prefix_exp else worst(result, ssh_class(rest, stdin))
+        if prefix_exp:
+            return "carries"
+        c = ssh_class(rest, stdin)
+        if c == "inline" and state.get("ssh_cfg"):
+            return "carries"  # the command also names ssh's config: a Host block written there applies to this ssh
+        return worst(result, c)
     if base in ("scp", "rsync", "sftp", "ssh-copy-id"):
         return "carries"
     if base in DATA or base in COMPLEX:
         # COMPLEX tools can run a program or write a file through their options or script (sed e and w, git -c
         # and aliases, rg --pre, sort --compress-program, ...). Rather than list those, any ssh text in their own
         # words, or stored earlier, asks; git keeps an exact allowlist for commit messages and log searches.
-        if base in COMPLEX and (ANY_REMOTE.search(text) or state.get("remote_data")) and not tool_plain(base, rest):
+        if base in COMPLEX and (ANY_REMOTE.search(text) or state.get("remote_data")) \
+                and not tool_plain(base, rest, state):
             return "carries"
         if base == "sed" and stdin and not sed_plain(rest):
             return "carries"  # `... | sed 's/^/ /ge'` would run each input line: only plain scripts read stdin
         if WORD.search(text):
             # `echo 'ssh h ..' > x`, `sed -Ei`, `sort -ro`, `sed w`, `--output=`, `uniq - f`: too many ways for a data
-            # command to store the text in a file, so any later command that may run one asks
+            # command to store the text in a file, so any later command that may run one asks. A plain git
+            # (a commit message, a log search) with no redirect writes it only into .git objects, which git never
+            # runs, and cat, echo, grep ... with no redirect write no file at all, so a later plain git
+            # (`git commit -m 'ssh docs' && git log -1`, `git commit -m "$(cat <<'EOF' ...)"`) still passes.
             state["remote_data"] = True
+            if writes or base not in NO_FILE_WRITE:
+                state["cfg_data"] = True
         return result
     # any other command: it may run whatever its words, its stdin or earlier stored text hold
     if ANY_REMOTE.search(text) or state.get("remote_data"):
@@ -553,6 +589,8 @@ def classify(text, depth=0, state=None):
     """state is shared with the enclosing command when text is a $(...): ssh text stored outside it reaches the
     commands inside, and text stored inside reaches the commands after it."""
     state = {} if state is None else state
+    if SSH_CONFIG.search(text):
+        state["ssh_cfg"] = True
     if not WORD.search(text) and not state.get("remote_data"):
         return "none"
     if depth > 6 or len(text) > MAX_LEN:
@@ -583,7 +621,7 @@ def classify(text, depth=0, state=None):
             # text naming a remote command flows down the pipe (into tee, sort -o, a file): a later command may run it
             seg_text = " ".join(w["v"] for w in words) + " " + " ".join(o.get("body", "") for o in seg if o["op"])
             if WORD.search(seg_text):
-                state["remote_data"] = True
+                state["remote_data"] = state["cfg_data"] = True
         piped, seg = t["v"] in ("|", "|&"), []
     return result
 
