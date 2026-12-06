@@ -99,15 +99,31 @@ FIND_WRITES = re.compile(r"-(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprin
 # variables bash sets from the command itself: $_ (the last word of the previous command), positional ones (set --)
 SHELL_SET = re.compile(r"\$\{?(?:_|BASH_[A-Z]+|REPLY|FUNCNAME|OPTARG|MAPFILE|[@*0-9])")
 # `${x:=v}`, `${x=v}` assign as they expand, and `$((x=1))` too
-EXPANSION_ASSIGN = re.compile(r"\$\{!?([A-Za-z_][A-Za-z0-9_]*)?[^}]*=|\$\(\(")
+EXPANSION_ASSIGN = re.compile(r"\$\{!?([A-Za-z_][A-Za-z0-9_]*)?[^}]*=|\$\(\([^)]*(?:[^=!<>]=[^=]|\+\+|--)")
+
+
+# the text of a `$((...))` the lexer kept as a substitution: `(` arithmetic `)`, no command syntax or substitution
+ARITH = re.compile(r"\((?:[0-9A-Za-z_+*/%^~!=<>?:,.#\s-]|\$(?!\()|\([^()$`]*\))*\)")
 
 
 def exp_assign(name, state):
     """A variable set from an expansion. ssh sends only exported ones (SendEnv), so mark it only if it may be
-    exported: set -a was seen, it is in the environment already, or its name is upper case (the profile may have
-    exported it). An empty name (`$((...))`, an odd form) counts."""
-    if state.get("allexport") or not name or name in os.environ or not re.search(r"[a-z]", name):
+    exported: set -a was seen, `export NAME` appears anywhere in the command (before or after), it is in the
+    environment already, its name is upper case (the profile may have exported it), or it starts with LC_ or LANG
+    (the usual SendEnv patterns, `LC_x` too). An empty name (`$((x=1))`, an odd form) counts."""
+    state.setdefault("exp_names", set()).add(name)
+    if state.get("allexport") or not name or name in os.environ or not re.search(r"[a-z]", name) \
+            or name.startswith(("LC_", "LANG")) or name in state.get("exported", ()):
         state["exp_assigned"] = True
+
+
+def export_names(words, state):
+    """`export NAME`: a name assigned from an expansion earlier or later in the command is sent too."""
+    for w in words:
+        name = w["v"].partition("=")[0]
+        state.setdefault("exported", set()).add(name)
+        if name in state.get("exp_names", ()) or w["exp"]:
+            state["exp_assigned"] = True
 OUT_REDIRS = {">", ">>", ">|", ">&", "&>", "&>>", "<>"}
 # long options of rg, ugrep, grep and sort that run a program or load options, matched by any abbreviation
 RUN_OPTS = ("--pre", "--pre-glob", "--compress-program", "--filter", "--hostname-bin", "--pager", "--files0-from",
@@ -612,8 +628,8 @@ def segment_class(seg, piped, after_ssh, depth, state):
         if base == "set" and any(w["v"] == "allexport" or re.fullmatch(r"-[A-Za-z]*a[A-Za-z]*", w["v"])
                                  for w in rest):
             state["allexport"] = True  # `set -a`: every later assignment is exported
-        if base == "export" and any(w["exp"] for w in rest):
-            state["exp_assigned"] = True
+        if base == "export":
+            export_names(rest, state)
         if base == "printf" and any(w["exp"] for w in rest):
             k = next((n for n, w in enumerate(rest) if w["v"].startswith("-v")), 0)
             name = rest[k]["v"][2:] or (rest[k + 1]["v"] if k + 1 < len(rest) else "")
@@ -712,6 +728,8 @@ def classify(text, depth=0, state=None):
     state = {} if state is None else state
     if depth > 6 or len(text) > MAX_LEN:
         return "carries"
+    if depth and ARITH.fullmatch(text) and not re.search(r"[A-Za-z0-9_]\s+[A-Za-z_$]", text):
+        return "none"  # `$((60*5))`: arithmetic, not a command (two words in a row would be one: `$( (touch c))`)
     if not WORD.search(text) and not state.get("remote_data"):
         if depth:
             scan_writes(text, depth, state)
