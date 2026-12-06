@@ -117,7 +117,9 @@ def evaluates(w, state):
     naming a variable, a subscript naming one (even quoted: test -v 'a[x]'), or after declare/typeset/local an
     assignment from a name (`declare -i y; y=x`)."""
     v = w["v"]
-    if SUBSCRIPT.search(v) or any(re.search(r"[A-Za-z_]", a) for a in w.get("arith", [])):
+    if any(re.search(r"[A-Za-z_]", a) for a in w.get("arith", [])):
+        return True
+    if SUBSCRIPT.search(v) and not ASSIGN.fullmatch(v):  # `x='a[$(..)]'` only stores the text
         return True
     if state.get("declared") and ASSIGN.fullmatch(v) and re.search(r"[A-Za-z_]", v.partition("=")[2]):
         return True
@@ -597,10 +599,21 @@ def segment_class(seg, piped, after_ssh, depth, state):
     # ($((x)), $[x], ${a[x]}, ${s:x}, [[ x -eq 1 ]], `y=x` after declare -i), indirection (${!x}), prompt
     # expansion (${x@P}), a subscript in a name (test -v a[x], printf -v a[x]). Rather than list them, any
     # expansion beyond the plain forms counts: `x='a[$(ssh h id)]'; echo ${!x}`
+    lead, lead_remote = 0, False  # this command's own assignments store first: `x='a[$(ssh h id)]' y=${!x}`
+    while lead < len(args) and ASSIGN.fullmatch(args[lead]["v"]):
+        val = args[lead]["v"].partition("=")[2]
+        if args[lead]["exp"] or CODE.search(val):
+            state["stored_code"] = True
+        lead_remote = lead_remote or bool(ANY_REMOTE.search(val))
+        lead += 1
+    cmd = next((w["v"] for w in args[lead:] if w["v"] not in KEYWORDS), "")
+    names_var = (cmd in ("test", "[", "[[") and any(w["v"] in ("-v", "-R") for w in args)) \
+        or (cmd == "printf" and any(w["v"].startswith("-v") for w in args)) or cmd == "unset"
     if state.get("stored_code") and (
             any(evaluates(w, state) for w in args + targets + bodies)
+            or (names_var and any(w["exp"] for w in args[lead:]))  # `test -v "$x"`: the value is a name, a[...]
             or (args[:1] and args[0]["v"] == "[[" and any(w["v"] in ARITH_TESTS for w in args))):
-        if state.get("remote_data"):
+        if state.get("remote_data") or lead_remote:
             return "carries"
         state["wrote"] = True  # the stored command may write a file, ssh's config say
     for w in args:

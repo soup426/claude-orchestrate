@@ -484,6 +484,13 @@ c carries $'x=\'a[$(ssh h id)]\'; cat <<EOF\n$((x))\nEOF'
 c carries $'x=\'a[$(touch c)]\'; cat <<EOF\n${a[x]}\nEOF\nssh h uptime'
 c inline "x='a[\$(touch c)]'; echo \"\$x\" \${x} \${x:-d} \${x%.*} \${x//a/b}; ssh h uptime"
 c inline "n=5; echo \${!n} \${a[n]} \$((n+1)); ssh h uptime"
+c carries "x='a[\$(ssh h id)]'; test -v \"\$x\""
+c carries "x='a[\$(ssh h id)]'; [ -v \"\$x\" ]"
+c carries "x='a[\$(ssh h id)]'; printf -v \"\$x\" %s 1"
+c carries "x='a[\$(touch c)]'; unset \"\$x\"; ssh h uptime"
+c carries "x='a[\$(ssh h id)]' y=\${!x}"
+c carries "x='a[\$(touch c)]' y=\${!x}; ssh h uptime"
+c inline "x='a[\$(touch c)]'; test -n \"\$x\"; printf '%s' \"\$x\"; ssh h uptime"
 c carries "echo \$((x=-5)); rg ssh \$x f"
 c carries "for LC_ALL in \$(cat f); do ssh h id; done"
 c carries "find . -name x -exec touch c \\; ; ssh h id"
