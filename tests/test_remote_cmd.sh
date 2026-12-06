@@ -438,11 +438,25 @@ c inline "uptime; hostname; ssh h uptime"
 c inline "find . -name x | head; ssh h uptime"
 c inline "out=abc; ssh h uptime"
 c carries "set -- --pre=sh; rg ssh \$1 f"
-c carries ": \${x:=\$(cat f)}; ssh h id"
+c inline ": \${x:=\$(cat f)}; ssh h id"  # x is not exported: ssh cannot send it
+c carries ": \${LC_X:=\$(cat f)}; ssh h id"
 c carries "for LC_ALL in \$(cat f); do ssh h id; done"
 c carries "find . -name x -exec touch c \\; ; ssh h id"
 c carries $'cat <<\'E\'F\nEF\nssh h id\nE\nEF'
 c inline "command -v ssh && ssh h uptime"
+# sixth review: a backslash-newline in an unquoted here-document body; SendEnv only for exported names
+c carries $'cat <<EOF\nE\\\nOF\nssh h id\nEOF'
+c carries $'cat <<-EOF\nE\\\n\tOF\nssh h id\nEOF'
+c carries $'cat <<EOF | cat\nEO\\\nF\nssh h \'sh -s\' < evil.sh\nEOF'
+c none $'cat <<\'EOF\'\nx\\\nssh h id\nEOF'
+c inline "out=\$(ssh h1 uptime); ssh h2 uptime"
+c inline "x=\$(date +%s); ssh h uptime"
+c carries "LANG=\$(cat f); ssh h id"
+c carries "set -a; x=\$(cat f); ssh h id"
+c carries "for LC_X in \$(cat f); do ssh h id; done"
+c inline "ssh h 'echo \$((1+1))'"
+c inline "ssh h 'x=\$((1+1)); echo \${x:=1}'"
+c carries "echo \"\${x:=--pre=sh}\" >/dev/null; rg ssh \$x f"
 # real probe shapes that must stay prompt-free
 c inline "ssh -o BatchMode=yes -o ConnectTimeout=5 h 'journalctl -n 5' 2>&1 | tail -3"
 c inline "estate-warm h1 h2 && ssh h1 uptime; ssh h2 'df -h /'"

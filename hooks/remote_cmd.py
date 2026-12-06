@@ -28,8 +28,9 @@ READ_ONLY one in a writing form. An inline ssh after such a segment is "carries"
 Host block with a ProxyCommand or a forward), under any spelling of its path. A $(...) with no ssh word is still
 scanned for writes, and a command with a `for` loop is read twice, since the body runs again. An inline ssh after
 an assignment from an expansion (`LC_ALL=$(cat f)`, export, printf -v, a for list, `${x:=...}`) is "carries" too,
-as ssh may send the variable (SendEnv). A here-document delimiter other than a plain or wholly quoted word
-(`<<\\EOF`, `<<E"O"F`) is a parse error: bash would end the body somewhere else.
+as ssh may send the variable (SendEnv), when the variable may be exported (see exp_assign). A here-document
+delimiter other than a plain or wholly quoted word (`<<\\EOF`, `<<E"O"F`), and a backslash at the end of a line
+in an unquoted here-document, are parse errors: bash would end the body somewhere else.
 Groups, subshells, functions, case, while and until, process substitution, `<&`, a variable, glob or brace as the
 command word, a parse error and a command over MAX_LEN characters are all "carries". A $(...) or backtick is
 classified on its own, and is "carries" when its segment has stdin. main-bash-cap-gate.sh asks before a "carries"
@@ -98,7 +99,15 @@ FIND_WRITES = re.compile(r"-(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprin
 # variables bash sets from the command itself: $_ (the last word of the previous command), positional ones (set --)
 SHELL_SET = re.compile(r"\$\{?(?:_|BASH_[A-Z]+|REPLY|FUNCNAME|OPTARG|MAPFILE|[@*0-9])")
 # `${x:=v}`, `${x=v}` assign as they expand, and `$((x=1))` too
-EXPANSION_ASSIGN = re.compile(r"\$\{[^}]*=|\$\(\(")
+EXPANSION_ASSIGN = re.compile(r"\$\{!?([A-Za-z_][A-Za-z0-9_]*)?[^}]*=|\$\(\(")
+
+
+def exp_assign(name, state):
+    """A variable set from an expansion. ssh sends only exported ones (SendEnv), so mark it only if it may be
+    exported: set -a was seen, it is in the environment already, or its name is upper case (the profile may have
+    exported it). An empty name (`$((...))`, an odd form) counts."""
+    if state.get("allexport") or not name or name in os.environ or not re.search(r"[a-z]", name):
+        state["exp_assigned"] = True
 OUT_REDIRS = {">", ">>", ">|", ">&", "&>", "&>>", "<>"}
 # long options of rg, ugrep, grep and sort that run a program or load options, matched by any abbreviation
 RUN_OPTS = ("--pre", "--pre-glob", "--compress-program", "--filter", "--hostname-bin", "--pager", "--files0-from",
@@ -351,6 +360,9 @@ def lex(text):
                 e = n if e < 0 else e
                 line = text[j:e]
                 j = e + 1
+                if not op.get("quoted") and (len(line) - len(line.rstrip("\\"))) % 2:
+                    # bash joins `E\` and `OF` in an unquoted body before it looks for the delimiter
+                    raise Unparsed("backslash-newline in an unquoted here-document")
                 if (line.lstrip("\t") if op["v"] == "<<-" else line) == delim:
                     break
                 lines.append(line)
@@ -549,7 +561,7 @@ def segment_class(seg, piped, after_ssh, depth, state):
         if args[i]["v"] not in KEYWORDS:
             state["assigned"] = True  # a later $NAME may hold a value from this command (see risky)
             if args[i]["exp"]:
-                state["exp_assigned"] = True  # `LC_ALL=$(cat f); ssh h ...`: ssh may send it (SendEnv)
+                exp_assign(args[i]["v"].partition("=")[0], state)  # `LC_ALL=$(cat f); ssh h ...`
         if args[i]["v"] not in KEYWORDS and ANY_REMOTE.search(val):
             state["remote_data"] = True  # `cmd='ssh h ...'`: a later command may run it
             prefix_remote = True  # `GIT_PAGER='ssh h ...' git log`: or this one, through its environment
@@ -563,8 +575,8 @@ def segment_class(seg, piped, after_ssh, depth, state):
         return "carries"  # a glob or brace command word hides its name: `/usr/bin/ss[h]`, `{ss,}h`
     if v == "for":
         state["assigned"] = state["loop"] = True  # classify() reads the body a second time
-        if any(w["exp"] for w in args[i + 1:]):
-            state["exp_assigned"] = True
+        if i + 1 < len(args) and any(w["exp"] for w in args[i + 2:]):
+            exp_assign(args[i + 1]["v"], state)
         if any(WORD.search(w["v"]) for w in args[i + 1:]):
             state["remote_data"] = True
         return result  # `for x in WORDS`: data
@@ -597,8 +609,15 @@ def segment_class(seg, piped, after_ssh, depth, state):
         return "carries"
     if base in ("export", "set") or (base == "printf" and any(w["v"].startswith("-v") for w in rest)):
         state["assigned"] = True  # `set -- --pre=sh`, `printf -v x ...`, `export x=...` set variables
-        if any(w["exp"] for w in rest):
+        if base == "set" and any(w["v"] == "allexport" or re.fullmatch(r"-[A-Za-z]*a[A-Za-z]*", w["v"])
+                                 for w in rest):
+            state["allexport"] = True  # `set -a`: every later assignment is exported
+        if base == "export" and any(w["exp"] for w in rest):
             state["exp_assigned"] = True
+        if base == "printf" and any(w["exp"] for w in rest):
+            k = next((n for n, w in enumerate(rest) if w["v"].startswith("-v")), 0)
+            name = rest[k]["v"][2:] or (rest[k + 1]["v"] if k + 1 < len(rest) else "")
+            exp_assign(name, state)
     if base in DATA or base in COMPLEX:
         # COMPLEX tools can run a program or write a file through their options or script (sed e and w, git -c
         # and aliases, rg --pre, sort --compress-program, ...). Rather than list those, any ssh text in their own
@@ -693,8 +712,6 @@ def classify(text, depth=0, state=None):
     state = {} if state is None else state
     if depth > 6 or len(text) > MAX_LEN:
         return "carries"
-    if EXPANSION_ASSIGN.search(text):
-        state["assigned"] = state["exp_assigned"] = True  # `echo ${x:=--pre=sh}; rg ssh $x f`
     if not WORD.search(text) and not state.get("remote_data"):
         if depth:
             scan_writes(text, depth, state)
@@ -712,6 +729,12 @@ def classify(text, depth=0, state=None):
 def segments(toks, depth, state):
     result, seg, piped, prev_ssh = "none", [], False, False
     for t in toks + [{"v": ";", "op": True}]:
+        # `${x:=v}`, `${x=v}`, `$((x=1))` assign as they expand: in an unquoted or double-quoted word, or the body
+        # of an unquoted here-document (not in single-quoted remote text)
+        src = t.get("body", "") if t["op"] and not t.get("quoted") else (t["v"] if not t["op"] and t["exp"] else "")
+        for m in EXPANSION_ASSIGN.finditer(src):
+            state["assigned"] = True  # `echo ${x:=--pre=sh}; rg ssh $x f`
+            exp_assign(m.group(1) or "", state)
         if not (t["op"] and t["v"] in SEPS):
             seg.append(t)
             continue
