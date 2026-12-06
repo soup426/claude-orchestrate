@@ -13,9 +13,10 @@ one of these shapes, and nothing else in the command can feed or run a remote co
     redirect into a file, tee, base64, curl, wget, dd, or pipe into a shell or interpreter
   - a data command (grep, cat, head, jq, ...). sed, git, sort, rg, ugrep and less can run a program or write a
     file through their options or script, so when their own words name ssh, or ssh text was stored earlier in the
-    command, they pass only in a plain form (a sed script of print, delete and s commands with plain flags; git
-    commit, log, show, diff, status or add with allowlisted options; rg, ugrep and sort without a program option);
-    a sed fed by stdin always needs a plain script
+    command, they pass only in a plain form (a sed script, read left to right, of print, delete and s commands with
+    plain flags; git commit, log, show, diff, status or add with allowlisted options; rg, ugrep and sort without a
+    program option), with no expansion and no glob or brace that could become an option (a git -m message may be an
+    expansion); a sed fed by stdin always needs a plain script
   - an assignment, a `for NAME in WORDS` header, a keyword (if, then, do, done, ...), or any other command whose
     own words never mention ssh, scp, rsync or sftp, which reads no local stdin, and which comes after no
     assignment, for list or data command whose text names ssh (it might run that text from a variable or file)
@@ -78,8 +79,64 @@ GIT_PLAIN_OPT = re.compile(r"-(?:[qamvsnp]|am|[0-9]+|-(?:quiet|amend|no-edit|one
                            re.S)
 # a sed script fed by stdin: s commands with plain flags, addresses, and commands that only print or delete
 SED_S = re.compile(r"s(?P<d>[^\\\n\sA-Za-z0-9])(?:\\.|(?!(?P=d)).)*(?P=d)(?:\\.|(?!(?P=d)).)*(?P=d)[gpIiMm0-9]*", re.S)
-SED_ADDR = re.compile(r"/(?:\\.|[^/\\])*/[IM]*", re.S)
-SED_REST = re.compile(r"[0-9,$!;{}\spdqnNgGhHxl=~+-]*")
+SED_ADDR = re.compile(r"[0-9]+(?:~[0-9]+)?|\$|/(?:\\.|[^/\\])*/[IM]*", re.S)
+SED_ADDR2 = re.compile(r"[+~][0-9]+")
+SED_SIMPLE = set("pdnNgGhHx=}")  # commands that only print, delete, move lines or close a block
+
+
+def risky(w):
+    """A word whose value is not in the text: an expansion, or a glob or brace that could become an option."""
+    return w["exp"] or (w.get("glob") and (w["v"].startswith(tuple("-*?[{")) or "{" in w["v"]))
+
+
+def sed_script_plain(s):
+    """Read a sed script left to right, as sed does: every command must be one that cannot run or write anything."""
+    if "[" in s:
+        return False  # in a bracket expression the delimiter does not end the regex: `s/[/]//ge` is an e flag
+    i, n = 0, len(s)
+
+    def blanks(i):
+        while i < n and s[i] in " \t":
+            i += 1
+        return i
+
+    while True:
+        while i < n and s[i] in " \t\n;":
+            i += 1
+        if i >= n:
+            return True
+        m = SED_ADDR.match(s, i)
+        if m:
+            i = blanks(m.end())
+            if i < n and s[i] == ",":
+                m = SED_ADDR.match(s, blanks(i + 1)) or SED_ADDR2.match(s, blanks(i + 1))
+                if not m:
+                    return False
+                i = blanks(m.end())
+            if i < n and s[i] == "!":
+                i = blanks(i + 1)
+        if i >= n:
+            return False
+        c = s[i]
+        if c == "{":
+            i += 1
+            continue  # a block opens: the next command may follow at once
+        if c in SED_SIMPLE:
+            i += 1
+        elif c in "qQl":
+            i = blanks(i + 1)
+            while i < n and s[i].isdigit():
+                i += 1  # exit code or line length
+        elif c == "s":
+            m = SED_S.match(s, i)
+            if not m:
+                return False
+            i = m.end()
+        else:
+            return False  # e, w, r, R, W, a, i, c, y, b, t, :, #, F, z, v and anything unknown
+        i = blanks(i)
+        if i < n and s[i] not in ";\n}":
+            return False  # `s/a/b/ e`, `p w f`: text after a command that is not a separator
 
 
 def tool_plain(base, rest):
@@ -91,6 +148,8 @@ def tool_plain(base, rest):
     if base == "less":
         return False
     for w in rest:  # rg, ugrep, sort: short flags and long options other than RUN_OPTS
+        if risky(w):
+            return False  # `x='--pre=ssh'; rg $x ...`
         name = w["v"].split("=", 1)[0]
         if name.startswith("--") and len(name) > 2 and any(o.startswith(name) for o in RUN_OPTS):
             return False
@@ -98,13 +157,18 @@ def tool_plain(base, rest):
 
 
 def git_plain(rest):
-    if not rest or rest[0]["v"] not in GIT_PLAIN_SUBS:
+    if not rest or rest[0]["v"] not in GIT_PLAIN_SUBS or risky(rest[0]):
         return False
+    for j, w in enumerate(rest[1:], 1):
+        if risky(w) and not (w["exp"] and not w.get("glob") and rest[j - 1]["v"] in ("-m", "-am", "--message")):
+            return False  # an expansion only as a commit message: `git commit -m "$(cat <<'EOF' ...)"`
     return all(GIT_PLAIN_OPT.fullmatch(w["v"]) for w in rest[1:] if w["v"].startswith("-"))
 
 
 def sed_plain(rest):
     """Options -n -E -r -u -z -s and -e, and scripts whose every command only prints, deletes or substitutes."""
+    if any(risky(w) for w in rest):
+        return False  # `sed -n "$x"`: the script, or an option, is only known at run time
     scripts, j = [], 0
     while j < len(rest):
         v = rest[j]["v"]
@@ -121,13 +185,7 @@ def sed_plain(rest):
         elif not scripts:
             scripts.append(v)  # the first operand is the script, the rest are input files
         j += 1
-    for s in scripts:
-        if "[" in s:
-            return False  # in a bracket expression the delimiter does not end the regex: `s/[/]//ge` is an e flag
-        s = SED_ADDR.sub("", SED_S.sub("", s))
-        if not SED_REST.fullmatch(s):
-            return False
-    return bool(scripts)
+    return bool(scripts) and all(sed_script_plain(s) for s in scripts)
 
 
 _END = r"(?![^\s;&|])"
