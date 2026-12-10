@@ -7,7 +7,12 @@ for f in "$A"/*.md; do
   n=$((n+2))
   [ "$(head -n1 "$f")" = "---" ] && [ "$(sed -n '2,$p' "$f" | grep -c '^---$')" -ge 1 ] || { bad "$(basename "$f") has no frontmatter"; continue; }
   e=$(sed -n '2,/^---$/{s/^effort: *//p}' "$f")
-  case "$e" in high|xhigh) ;; *) bad "$(basename "$f") effort is '${e:-unset}', want high or xhigh" ;; esac
+  # researcher may run medium (effort trial since 2026-12-09); every other role high or xhigh
+  case "$e" in
+    high|xhigh) ;;
+    medium) [ "$(basename "$f")" = researcher.md ] || bad "$(basename "$f") effort is 'medium', only researcher.md may be medium" ;;
+    *) bad "$(basename "$f") effort is '${e:-unset}', want high or xhigh (researcher: medium too)" ;;
+  esac
   m=$(sed -n '2,/^---$/{s/^model: *//p}' "$f")
   [ "$m" = sonnet ] || bad "$(basename "$f") model is '${m:-unset}', want sonnet"
 done
