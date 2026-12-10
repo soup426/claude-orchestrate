@@ -29,7 +29,7 @@ Prefer an edit to an existing skill over a new skill. At most three proposals. Z
 
 ## 3. Write the proposals
 
-Get this session's id from your scratchpad directory path, which the system prompt gives as `/tmp/claude-<uid>/<project>/<SESSION_ID>/scratchpad`: the component just before `/scratchpad` is the id and the transcript file name. Never take the newest transcript across projects: other sessions run at the same time.
+Get this session's id with `echo "$CLAUDE_CODE_SESSION_ID"` in Bash: it is the id and the transcript file name. Never take the newest transcript across projects: other sessions run at the same time.
 
 Pipe the proposals as JSON into the writer shipped with this workflow (`~/.claude/orchestrate/write_proposals.py`), which validates them and never overwrites:
 

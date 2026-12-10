@@ -1,6 +1,6 @@
 # claude-orchestrate
 
-A multi-agent workflow for [Claude Code](https://code.claude.com): the main session (Opus) plans and integrates, Sonnet subagents do the work in parallel, and an independent reviewer checks every task.
+A multi-agent workflow for [Claude Code](https://code.claude.com): the main session plans and integrates, Sonnet subagents do the work in parallel, and an independent reviewer checks every task.
 
 What you get:
 

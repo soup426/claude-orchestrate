@@ -5,7 +5,7 @@ description: Use when the user asks Claude to choose between options, or says th
 
 # Decide
 
-The user usually does not know the best option and would otherwise just ask you. Make the decision for them, based on what you know about their setup and what you find, and show your work briefly. You are the main session (Opus); stay here, do not fork.
+The user usually does not know the best option and would otherwise just ask you. Make the decision for them, based on what you know about their setup and what you find, and show your work briefly. You are the main session; stay here, do not fork.
 
 ## Scope
 
