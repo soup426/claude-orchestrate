@@ -102,6 +102,8 @@ def main():
                 c, bad = {}, f"bad JSON: {e}"
             if not bad and not isinstance(c.get("last_assistant_message"), str):
                 bad = "no last_assistant_message string"
+            if not bad and not isinstance(c.get("group", ""), str):
+                bad = "group must be a string"
             if not bad and c.get("want", "?") not in ("block", "allow", "?"):
                 bad = f"want must be block, allow or ?, not {c.get('want')!r}"
             cid = str(c.get("id", f"line-{n}")) if isinstance(c, dict) else f"line-{n}"
@@ -116,7 +118,7 @@ def main():
         g = groups.setdefault(r["group"] or "-", {"block": 0, "allow": 0, "error": 0})
         g[r["got"]] += 1
     for g, c in sorted(groups.items()):
-        print(f"{g}: block {c['block']}, allow {c['allow']}, error {c['error']}")
+        print(f"{clean(g)}: block {c['block']}, allow {c['allow']}, error {c['error']}")
     wrong = [r for r in results if r["want"] in ("block", "allow") and r["got"] != r["want"]]
     for r in wrong:
         print(f"DISAGREE {clean(r['id'])}: want {r['want']}, got {r['got']}: {clean(r['reason'][:200])}")

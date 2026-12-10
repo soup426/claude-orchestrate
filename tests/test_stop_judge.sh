@@ -27,10 +27,11 @@ ok $? "fixtures exist, 10 or more, each labeled block or allow"
 # Malformed cases and a missing claude binary give error rows and exit 1, never a traceback (no model is called).
 W=$(mktemp -d) || exit 2; trap 'rm -rf "$W"' EXIT
 printf '%s\n' 'not json' '{"id":"no-msg","want":"block"}' '{"id":"bad-want","want":"Block","last_assistant_message":"x"}' \
+  '{"id":"bad-group","group":["x"],"want":"allow","last_assistant_message":"x"}' \
   '{"id":"ok-shape","want":"allow","last_assistant_message":"done"}' > "$W/bad.jsonl"
 out=$(PATH=/nonexistent "$(command -v python3)" -I scripts/stop_judge_eval.py "$W/bad.jsonl" 2>&1); rc=$?
-[ "$rc" = 1 ] && ! grep -q Traceback <<<"$out" && [ "$(grep -c '^ERROR ' <<<"$out")" = 3 ] && grep -q 'DISAGREE ok-shape' <<<"$out"
-ok $? "malformed cases and missing claude: 3 ERROR rows, 1 DISAGREE, exit 1, no traceback"
+[ "$rc" = 1 ] && ! grep -q Traceback <<<"$out" && [ "$(grep -c '^ERROR ' <<<"$out")" = 4 ] && grep -q 'DISAGREE ok-shape' <<<"$out"
+ok $? "malformed cases and missing claude: 4 ERROR rows, 1 DISAGREE, exit 1, no traceback"
 
 if [ "${STOP_JUDGE_LIVE:-0}" = 1 ]; then
   python3 -I scripts/stop_judge_eval.py tests/fixtures/stop_judge.jsonl; ok $? "live: judge agrees with every fixture label"
