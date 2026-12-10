@@ -136,5 +136,19 @@ for c in "git -C $R diff --outp=/tmp/x 6a14c85" "git -C $R diff --out=/tmp/x" "g
   "git -C $R diff \`id\`" "git -C $R diff 6a14c85"$'\n'"id" "cd $R && git diff" "cat ~/.ssh/id_ed25519" "systemd-run --user --scope -- bash -c 'cd $R && make'" \
   "python3 -I ~/.claude/orchestrate/copy_repo.py back C $R a.py; rm -rf ~" "python3 -I /tmp/copy_repo.py make $R t" "python3 -I ~/.claude/orchestrate/copy_repo.py nuke $R" \
   "python3 ~/.claude/orchestrate/copy_repo.py make $R t" "git -C $R diff *" "" ; do t fixer deny "$c"; done
+# no jq on PATH: every role denies with exit 2 (the worker's JSON deny needs jq, so without this it passed everything)
+for r in worker fixer; do n=$((n+1))
+  echo '{"tool_input":{"command":"ssh host"}}' | env PATH=/nonexistent /bin/bash "$B" $r >/dev/null 2>&1; s=$?
+  [ "$s" -eq 2 ] || { echo "WRONG [$r] no jq: want exit 2, got $s"; fails=$((fails+1)); }
+done
+# jq present but failing: on the input read (stub fails always) or on the JSON deny (stub fails only for -n)
+S=$(mktemp -d); J=$(command -v jq); trap 'rm -f "$S/jq"; rmdir "$S" 2>/dev/null' EXIT
+printf '#!/bin/sh\nexit 1\n' > "$S/jq"; chmod +x "$S/jq"
+n=$((n+1)); echo '{"tool_input":{"command":"ssh host"}}' | env PATH="$S:$PATH" "$B" worker >/dev/null 2>&1; s=$?
+[ "$s" -eq 2 ] || { echo "WRONG [worker] jq read fails: want exit 2, got $s"; fails=$((fails+1)); }
+printf '#!/bin/sh\n[ "$1" = -n ] && exit 1\nexec %s "$@"\n' "$J" > "$S/jq"
+n=$((n+1)); echo '{"tool_input":{"command":"ssh host"}}' | env PATH="$S:$PATH" "$B" worker >/dev/null 2>&1; s=$?
+[ "$s" -eq 2 ] || { echo "WRONG [worker] jq deny fails: want exit 2, got $s"; fails=$((fails+1)); }
+rm -f "$S/jq"; rmdir "$S"
 echo "cases=$n fails=$fails"
 [ "$fails" -eq 0 ]

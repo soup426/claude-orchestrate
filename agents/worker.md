@@ -11,6 +11,8 @@ hooks:
       hooks:
         - type: command
           command: "$HOME/.claude/hooks/agent-bash-guard.sh worker"
+          timeout: 20
+          onFailure: block
     - matcher: "SubagentHandback"
       hooks:
         - type: command

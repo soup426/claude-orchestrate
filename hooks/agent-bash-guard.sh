@@ -4,7 +4,9 @@
 # few things workers share, not a boundary: the git tree and index, ssh and privilege, package installs, recursive rm,
 # the serial port, and the memory cap for test and build runners. It reads command text, so it can be wrong both ways.
 role=${1:-worker}
-cmd=$(jq -r '.tool_input.command // empty')
+# Every deny below is printed by jq, so without jq the guard would pass everything: refuse instead.
+command -v jq >/dev/null || { echo "agent-bash-guard ($role): jq is missing, so this guard cannot check the command. Report BLOCKED." >&2; exit 2; }
+cmd=$(jq -r '.tool_input.command // empty') || { echo "agent-bash-guard ($role): could not read the hook input. Report BLOCKED." >&2; exit 2; }
 # The fixer runs no task code: its reviewer runs the Check sandboxed. So it gets an allowlist, not the denylist below:
 # one plain git read or one copy_repo.py make/back per call, words of path characters only (no quotes, variables, globs,
 # redirects, separators or newlines). Deny is exit 2, so a missing jq fails closed. --output and --ext-diff write or run;
@@ -18,7 +20,8 @@ if [ "$role" = fixer ]; then
 fi
 deny() {
   jq -n --arg r "agent-bash-guard ($role): $1. The agent file forbids this; do the task without it or report BLOCKED. If you were only searching for this text, change the pattern (quote the pattern in single quotes, or e.g. grep -n 'git.stash' or 'ssh.')." \
-    '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"deny",permissionDecisionReason:$r}}'
+    '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"deny",permissionDecisionReason:$r}}' \
+    || { echo "agent-bash-guard ($role): $1." >&2; exit 2; }
   exit 0
 }
 has() { printf '%s' "$1" | command grep -qE -e "$2"; }   # -e: a pattern may start with --
