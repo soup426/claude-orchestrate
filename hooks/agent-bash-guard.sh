@@ -1,10 +1,21 @@
 #!/usr/bin/env bash
-# PreToolUse hook (Bash) for the worker agent, wired in its frontmatter. The read-only agents do not use it: their
+# PreToolUse hook (Bash) for the worker agent (and, with role fixer, the allowlist below), wired in their frontmatter. The read-only agents do not use it: their
 # commands run in a sandbox (sandbox_wrap.py). A worker runs arbitrary code by design, so this is a seatbelt for the
 # few things workers share, not a boundary: the git tree and index, ssh and privilege, package installs, recursive rm,
 # the serial port, and the memory cap for test and build runners. It reads command text, so it can be wrong both ways.
-role=worker
+role=${1:-worker}
 cmd=$(jq -r '.tool_input.command // empty')
+# The fixer runs no task code: its reviewer runs the Check sandboxed. So it gets an allowlist, not the denylist below:
+# one plain git read or one copy_repo.py make/back per call, words of path characters only (no quotes, variables, globs,
+# redirects, separators or newlines). Deny is exit 2, so a missing jq fails closed. --output and --ext-diff write or run;
+# any word starting --out or --ext is refused, in case a later git accepts abbreviations (2.56 rejects them).
+if [ "$role" = fixer ]; then
+  w='( [A-Za-z0-9_./~=-]+)*'
+  if [[ $cmd =~ ^git\ -C\ [A-Za-z0-9_./~-]+\ (diff|ls-files|status)$w$ && ! $cmd =~ \ --(out|ext) ]] \
+     || [[ $cmd =~ ^python3\ -I\ ~/\.claude/orchestrate/copy_repo\.py\ (make|back)$w$ ]]; then exit 0; fi
+  echo "agent-bash-guard (fixer): allowed are only 'git -C <repo> diff|ls-files|status <args>' and 'python3 -I ~/.claude/orchestrate/copy_repo.py make|back <args>', one per call, absolute paths, no quotes, variables, globs, pipes, redirects or ';' (read files with the Read tool). Otherwise stop and report RESULT: STUCK." >&2
+  exit 2
+fi
 deny() {
   jq -n --arg r "agent-bash-guard ($role): $1. The agent file forbids this; do the task without it or report BLOCKED. If you were only searching for this text, change the pattern (quote the pattern in single quotes, or e.g. grep -n 'git.stash' or 'ssh.')." \
     '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"deny",permissionDecisionReason:$r}}'

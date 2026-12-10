@@ -86,7 +86,12 @@ package installs, and the remote half of ssh (`inspector_guard.py`, since the sa
   input. `updatedInput` from a settings-level PreToolUse hook works in subagents on Claude Code 2.1.330 in auto mode
   (first open question: answered for settings hooks, not tested for frontmatter hooks).
 - Roles: reviewer and security have no network; researcher, inspector and verifier share the host network (the
-  inspector's allow-list includes local `curl` and `nc -z`). The worker and unknown agent types pass through.
+  inspector's allow-list includes local `curl` and `nc -z`). The worker and unknown agent types pass through. So does
+  the `fixer` (2026-12-09), which runs no task code: its sandboxed reviewer runs the Check, and the orchestrator runs
+  it in the real repo after reading the fix. `agent-bash-guard.sh fixer` holds its Bash to an allowlist (single
+  `git -C <repo> diff|ls-files|status` and `copy_repo.py make|back` commands, no shell syntax), and
+  `hooks/agent-spawn-guard.sh` refuses its Agent calls for any role but worker, worker-canary, reviewer and security.
+  Both read text, so they are seatbelts, not a boundary.
 - The inspector's whole command goes through `inspector_guard.py --require-check` before it is wrapped. A verifier
   command sees the ssh master sockets only when it passes the same check.
 - The memory cap is part of the rewrite, so read-only agents no longer type it. Claude Code's

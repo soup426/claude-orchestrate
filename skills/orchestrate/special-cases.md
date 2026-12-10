@@ -12,7 +12,7 @@ Loaded by the orchestrate skill only when one of these applies. G is the run's s
 
 **A command that rewrites build config** (`idf.py set-target`, `menuconfig`, `pio init`). It runs in a scratch copy, never the shared tree: read `build-config-copies.md` before you brief the task, list the copy in the ledger, and delete it before the final report.
 
-**Hardware.** Device checks are yours alone, after the code is integrated, and are named in the task table with their steps (stopping the service that holds the serial port, flashing, live probes). The serial port is exclusive: stop the service holding it, flash, capture the boot log, run the probes, start the service again. Never let two flashes or monitors overlap. A failed device check is a fix round for the owning task; after any edit made because of it, send a reviewer over that edit, then reflash.
+**Hardware.** Device checks are yours alone, after the code is integrated, and are named in the task table with their steps (stopping the service that holds the serial port, flashing, live probes). The serial port is exclusive: stop the service holding it, flash, capture the boot log, run the probes, start the service again. Never let two flashes or monitors overlap. A failed device check is a fix round for the owning task that you run yourself, never the fixer (it cannot flash or hold the port); after any edit made because of it, send a reviewer over that edit, then reflash.
 
 **Large reviews.** Split a review over about 1000 changed lines by code area, one reviewer each. A single file over about 800 lines gets its own reviewer.
 

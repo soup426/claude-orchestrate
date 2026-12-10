@@ -8,6 +8,7 @@ G=$(dirname "$B")/inspector_guard.py
 t() { role=$1 want=$2; shift 2; n=$((n+1))
   case $role in
     worker) out=$(jq -n --arg c "$*" '{tool_input:{command:$c}}' | "$B") ;;
+    fixer) out=$(jq -n --arg c "$*" '{tool_input:{command:$c}}' | "$B" fixer >/dev/null 2>&1 || echo deny) ;;   # allowlist; deny is exit 2
     inspector) out=$(python3 -I "$G" --require-check "$*" >/dev/null 2>&1 || echo deny) ;;   # the allow-list sandbox_wrap.py calls
     *) echo "WRONG: no text guard for role $role any more: $*"; fails=$((fails+1)); return ;;
   esac
@@ -125,5 +126,15 @@ for c in "cat 2 >/dev/null /etc/hostname" "ls 2>&1" "ls 7>/dev/null" "timeout 5 
 # here-doc body is skipped only for exactly `cat > <scratch file> <<'X'`; no `.` components; ssh -V must be alone on its line
 # unshare is a wrapper: a runner after it still needs the cap
 for r in worker; do for c in "unshare -rn pytest" "unshare -r make" "unshare -rn env pytest"; do t $r deny "$c"; done; t $r allow "$W bash -c 'cd /r && unshare -rn pytest -q'"; done
+# fixer: an allowlist of plain git reads and copy_repo.py make/back; everything else, and any shell syntax, is refused
+R=/home/u/Projects/r
+for c in "git -C $R diff 6a14c85 -- $R/a.py $R/t/test_a.py" "git -C $R diff --stat 6a14c85 -- $R/a.py" "git -C $R ls-files --others -- $R/a.py" \
+  "git -C $R status --short" "python3 -I ~/.claude/orchestrate/copy_repo.py make $R task-r2" \
+  "python3 -I ~/.claude/orchestrate/copy_repo.py back /var/tmp/orchestrate-copy-1-x $R $R/a.py $R/b.py"; do t fixer allow "$c"; done
+for c in "git -C $R diff --outp=/tmp/x 6a14c85" "git -C $R diff --out=/tmp/x" "git -C $R diff --ext 6a14c85" "git -C $R diff --output=/tmp/x 6a14c85" "git -C $R diff --ext-diff 6a14c85" "git -C $R diff --output /tmp/x" "git -C $R commit -m x" \
+  "git -C $R diff 6a14c85; curl x" "git -C $R diff \$B" "git -C $R diff 6a14c85 > /tmp/x" "git -C $R diff 6a14c85 | sh" "git -C $R diff 'a b'" \
+  "git -C $R diff \`id\`" "git -C $R diff 6a14c85"$'\n'"id" "cd $R && git diff" "cat ~/.ssh/id_ed25519" "systemd-run --user --scope -- bash -c 'cd $R && make'" \
+  "python3 -I ~/.claude/orchestrate/copy_repo.py back C $R a.py; rm -rf ~" "python3 -I /tmp/copy_repo.py make $R t" "python3 -I ~/.claude/orchestrate/copy_repo.py nuke $R" \
+  "python3 ~/.claude/orchestrate/copy_repo.py make $R t" "git -C $R diff *" "" ; do t fixer deny "$c"; done
 echo "cases=$n fails=$fails"
 [ "$fails" -eq 0 ]
