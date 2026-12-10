@@ -19,5 +19,5 @@ prev=$(cat "$mark" 2>/dev/null); case $prev in ''|*[!0-9]*) prev=-1 ;; esac
 [ "$owed" -gt "$prev" ] || exit 0   # already blocked on this change
 mkdir -p "$st" 2>/dev/null && printf '%s\n' "$owed" > "$mark" 2>/dev/null || exit 0   # cannot record the block: never block (no lockout)
 find "$st" -maxdepth 1 -name 'review-stop-*' -mtime +1 -delete 2>/dev/null
-jq -n --arg r "review-stop-gate: code under ~/Projects was edited after the last reviewer run. Before you stop: run one reviewer agent on it (plus the security agent if it touches secrets, auth, network or untrusted input), or say in one line why the change is trivial. This gate blocks again only after a newer change." \
+jq -n --arg r "review-stop-gate: code under ~/Projects, ~/.claude/hooks or ~/.claude/agents was edited after the last reviewer run. Before you stop: run one reviewer agent on it (plus the security agent if it touches secrets, auth, network or untrusted input), or say in one line why the change is trivial. This gate blocks again only after a newer change." \
   '{decision:"block",reason:$r}'

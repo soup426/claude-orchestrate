@@ -93,4 +93,10 @@ ls $P 2>&1 | head
 git -C $P diff > /tmp/d
 grep -c ";" $P/a.py
 EOF
+# The block message names every place the gate counts, so an agent-file edit is not blamed on ~/Projects
+n=$((n+1)); tp=$W/msg1.jsonl; edit Edit "$HOME/.claude/agents/w.md" > "$tp"
+r=$(jq -cn --arg t "$tp" '{session_id:"msg1", transcript_path:$t}' | bash "$H" 2>/dev/null | jq -r '.reason // empty')
+for d in '~/Projects' '~/.claude/hooks' '~/.claude/agents'; do
+  case $r in *"$d"*) ;; *) echo "WRONG: block reason does not name $d"; fails=$((fails+1)) ;; esac
+done
 echo "review-stop-gate cases=$n fails=$fails"; [ "$fails" -eq 0 ]
